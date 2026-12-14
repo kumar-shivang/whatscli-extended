@@ -173,6 +173,7 @@ func main() {
 	ctx.App.SetAfterDrawFunc(func(screen tcell.Screen) {
 		drawScrollBars(screen)
 		rewrapOnResize()
+		applyWindowTitle(screen)
 	})
 	ctx.App.SetMouseCapture(scrollBarMouse)
 	ctx.App.SetFocus(ctx.TextInput)

@@ -204,6 +204,7 @@ INI file, created with defaults on first run: `~/.config/whatscli/whatscli.confi
 | `show_command` | `jp2a --color` | Command that renders an image in the terminal |
 | `enable_notifications` | `true` | Master switch for notifications (new configs; an existing file keeps its own value) |
 | `use_terminal_bell` | `false` | Ring the terminal bell instead of playing the sound; the pop-up is still shown |
+| `unread_in_title` | `true` | Show the total unread count (muted chats excluded) in the terminal window title, e.g. `(3) whatscli` |
 | `notification_timeout` | `60` | Seconds between notifications for the same chat (0 turns the throttle off) |
 | `play_sound` | `true` | Play a sound with a notification; `false` silences both the sound and the bell |
 | `notification_sound` | empty | Path to your own sound file; empty uses the built-in sound |

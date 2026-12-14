@@ -7,6 +7,7 @@ _Last updated: 2026-11-23T10:02:35+00:00 (emoji picker, unreleased)_
 ## [Unreleased]
 
 ### Added
+- Terminal window title shows the total unread count, e.g. `(3) whatscli` (muted chats are not counted). Turn it off with `unread_in_title = false` under `[general]`.
 - VS Code mode (`--vscode`, `vscode_mode = true` under `[ui]`, or `/vs-code-mode [on|off]` at runtime): Alt+letter keys that do not collide with VS Code's integrated terminal shortcuts. Keys you customised are kept. The mouse toggle is now configurable (`toggle_mouse`, default `Ctrl+p`).
 - Windows: `install.ps1` (`irm ... | iex`) installs the latest release with checksum verification, and `/update` now works on Windows (the running exe is moved aside to `whatscli.exe.old` and removed on the next start).
 - `install.sh` (`curl ... | bash`) installs the latest release on Linux and macOS with checksum verification; `/update` installs the newest release over the running binary and exits; releases now include macOS (amd64, arm64) builds, and each merge to `master` is tagged `v1.7.N` and released by `.github/workflows/auto-release.yml`.
@@ -44,6 +45,7 @@ _Last updated: 2026-11-23T10:02:35+00:00 (emoji picker, unreleased)_
 ## [1.6.5] - 2026-10-31
 
 ### Added
+- Terminal window title shows the total unread count, e.g. `(3) whatscli` (muted chats are not counted). Turn it off with `unread_in_title = false` under `[general]`.
 - Help window: `F1`, `/help` or `Ctrl+?` opens a window over the screen with every key and command, grouped (getting around, keys for a selected message, all commands with their arguments). `Esc`, `Enter` or `q` closes it.
 - The top bar shows the main keys on the right: `F1` Help, `Ctrl+f` Find chat, `/` Commands, `Ctrl+q` Quit.
 
@@ -54,6 +56,7 @@ _Last updated: 2026-11-23T10:02:35+00:00 (emoji picker, unreleased)_
 ## [1.6.4] - 2026-10-31
 
 ### Added
+- Terminal window title shows the total unread count, e.g. `(3) whatscli` (muted chats are not counted). Turn it off with `unread_in_title = false` under `[general]`.
 - Find a chat by name: `Ctrl+f` (new key `find_chat`) or `/select ` opens a drop-down of matching chats and groups (name or number, newest first, up to 10); `Enter` or `Tab` opens the chosen one. `/select <name>` opens the newest match, or says that none matched. Works without a connection.
 
 ## [1.6.3] - 2026-10-31
@@ -64,6 +67,7 @@ _Last updated: 2026-11-23T10:02:35+00:00 (emoji picker, unreleased)_
 ## [1.6.2] - 2026-10-31
 
 ### Added
+- Terminal window title shows the total unread count, e.g. `(3) whatscli` (muted chats are not counted). Turn it off with `unread_in_title = false` under `[general]`.
 - Scroll bars on the right border of the message pane and the Status, Chats and Groups lists whenever the content is longer than the panel. With the mouse on (`Ctrl+p`), click the bar to jump there or drag the thumb.
 - Stored chats are listed at start, before a connection (or without one).
 
@@ -78,6 +82,7 @@ _Last updated: 2026-11-23T10:02:35+00:00 (emoji picker, unreleased)_
 Usability release requested after the first daily use of v1.6.0.
 
 ### Added
+- Terminal window title shows the total unread count, e.g. `(3) whatscli` (muted chats are not counted). Turn it off with `unread_in_title = false` under `[general]`.
 - Typing `/` on the input line opens a list of matching commands with their arguments and a short description; `Up`/`Down` move, `Tab` or `Enter` picks.
 - Every command entered is echoed in the message pane with its time, for example `(31-10-26 21:28:40) > /logout`.
 - `/more` is listed in `/help`.
@@ -91,6 +96,7 @@ Usability release requested after the first daily use of v1.6.0.
 Responsiveness, storage and sync fixes (ROADMAP rows 5, 6, 7, 9, 10, 11, 12, 24, 25, 32, 34 and 36). Verified with unit tests and a live run on `v1.6.0-rc1` (TESTING Table T3).
 
 ### Added
+- Terminal window title shows the total unread count, e.g. `(3) whatscli` (muted chats are not counted). Turn it off with `unread_in_title = false` under `[general]`.
 - Every Go source file starts with an SPDX licence line (`AGPL-3.0-only`; `BSD-3-Clause` for the third-party `qrcode/qrcode.go`), and CI fails when one is missing (`.github/scripts/check-spdx.sh`).
 - `@lid` contacts are imported at start and name their phone-number chat when the mapping is known.
 - "Delete for me" done on the phone removes the message here too and updates the chat preview.
@@ -116,6 +122,7 @@ Responsiveness, storage and sync fixes (ROADMAP rows 5, 6, 7, 9, 10, 11, 12, 24,
 LID chat merge (ROADMAP row 13) and removal of empty contact chats (row 33). Verified with unit tests and offline dry runs on copies of real databases.
 
 ### Added
+- Terminal window title shows the total unread count, e.g. `(3) whatscli` (muted chats are not counted). Turn it off with `unread_in_title = false` under `[general]`.
 - Chats stored under a LID (`@lid`) before WhatsApp revealed the phone number are merged into the phone-number chat once the mapping is known (after chat load and after each history sync): messages move over, the two chat list entries become one (name, newest preview, summed unread, pinned if either, archived only if both), and an open chat follows. A copy of a real synced database had 8 such duplicates. Message sender IDs are left as sent, because read receipts and backlog requests send them back to WhatsApp.
 
 ### Changed
@@ -126,6 +133,7 @@ LID chat merge (ROADMAP row 13) and removal of empty contact chats (row 33). Ver
 Branch `chore/catch-up` (`eee54c7` onward). Live-account checklist run 2026-10-31, recorded in [TESTING.md](TESTING.md) Table T3.
 
 ### Added
+- Terminal window title shows the total unread count, e.g. `(3) whatscli` (muted chats are not counted). Turn it off with `unread_in_title = false` under `[general]`.
 - Dual licence: AGPL-3.0-only (`LICENSE`) plus paid commercial licence (`LICENSE-COMMERCIAL.md`, support@palworks.ai). GitHub private vulnerability reporting enabled.
 - Message commands and keys, previously bound to commands that did not exist: `/download` (`d`), `/open` (`o`), `/show` (`s`, images only), `/url` (`u`), `/revoke` (`r`, own messages only). All take a message ID.
 - Media metadata is stored with every message (kind, mime type, file name, minimal serialised media proto) for live messages, history sync and sent media. Sent media is now stored and shown like sent text.
@@ -192,6 +200,7 @@ Upstream pull request 118 (merged 2025-03-19). Earlier versions of this file lab
 - Improved message handling, error feedback and UI interactions for the new backend.
 
 ### Added
+- Terminal window title shows the total unread count, e.g. `(3) whatscli` (muted chats are not counted). Turn it off with `unread_in_title = false` under `[general]`.
 - Automatic loading of recent chats after login or session restore.
 - Loading of the 20 most recent messages per chat, including text and image captions.
 - Loading of WhatsApp contacts for correct name display.
