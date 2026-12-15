@@ -252,7 +252,6 @@ func RenderChatTable() {
 	}
 
 	displayList := ctx.AllChats
-	updateWindowTitle(displayList)
 
 	// The time column (with the unread count) must stay visible, so names
 	// are cut to the width left over by the widest time cell.

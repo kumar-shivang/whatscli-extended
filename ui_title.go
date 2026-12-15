@@ -1,22 +1,29 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
 package main
 
 import (
 	"fmt"
-	"sync"
+	"time"
 
 	"github.com/PalWorks/whatscli/config"
 	"github.com/PalWorks/whatscli/messages"
-	"github.com/gdamore/tcell/v2"
 )
 
 // Terminal window title carrying the total unread count, e.g. "(3) whatscli".
-// The desired title is set from RenderChatTable and applied to the live
-// screen after the next draw, only when it changed.
-var (
-	titleMu      sync.Mutex
-	windowTitle  string
-	appliedTitle string
-)
+// The title is derived from ctx.AllChats after every draw and pushed to the
+// terminal only when it changed. Everything here runs on the tview UI
+// goroutine (the after-draw hook), so it needs no locking.
+
+// titleRefreshInterval is how often the title is re-derived while idle, so a
+// mute that expires (which fires no event) makes its unread messages count.
+const titleRefreshInterval = 30 * time.Second
+
+// titleSetter is the part of tcell.Screen the title needs.
+type titleSetter interface{ SetTitle(string) }
+
+// appliedTitle is the last title sent to the terminal.
+var appliedTitle string
 
 // unreadTitle returns the window title for a total unread count.
 func unreadTitle(total int) string {
@@ -42,23 +49,37 @@ func totalUnread(chats []*messages.Conversation, isMuted func(*messages.Conversa
 	return total
 }
 
-// updateWindowTitle records the title for the current chat list.
-func updateWindowTitle(chats []*messages.Conversation) {
+// applyTitle sends title to the screen unless it is already the applied one.
+// It reports whether the terminal was touched.
+func applyTitle(screen titleSetter, title string) bool {
+	if title == appliedTitle {
+		return false
+	}
+	screen.SetTitle(title)
+	appliedTitle = title
+	return true
+}
+
+// updateWindowTitle derives the title from the current chat list and applies
+// it. Call it from the after-draw hook.
+func updateWindowTitle(screen titleSetter) {
 	if !config.Config.General.UnreadInTitle {
 		return
 	}
-	t := unreadTitle(totalUnread(chats, chatIsMuted))
-	titleMu.Lock()
-	windowTitle = t
-	titleMu.Unlock()
+	applyTitle(screen, unreadTitle(totalUnread(ctx.AllChats, chatIsMuted)))
 }
 
-// applyWindowTitle pushes a changed title to the terminal; call after draw.
-func applyWindowTitle(screen tcell.Screen) {
-	titleMu.Lock()
-	defer titleMu.Unlock()
-	if windowTitle != "" && windowTitle != appliedTitle {
-		screen.SetTitle(windowTitle)
-		appliedTitle = windowTitle
+// startTitleRefresh redraws every titleRefreshInterval so the title follows
+// mute expiry; the after-draw hook then re-derives it. It stops with the app.
+func startTitleRefresh() {
+	if !config.Config.General.UnreadInTitle {
+		return
 	}
+	go func() {
+		t := time.NewTicker(titleRefreshInterval)
+		defer t.Stop()
+		for range t.C {
+			ctx.App.QueueUpdateDraw(func() {})
+		}
+	}()
 }
