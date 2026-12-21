@@ -5,6 +5,7 @@ package messages
 import (
 	"context"
 	"fmt"
+	"io"
 	"mime"
 	"net/http"
 	"os"
@@ -82,14 +83,27 @@ func sendMediaFile(sm *SessionManager, client *whatsmeow.Client, receiver, cmdNa
 				return
 			}
 
-			data, err := os.ReadFile(filePath)
+			f, err := os.Open(filePath)
 			if err != nil {
-				sm.uiHandler.PrintError(fmt.Errorf("failed to read file: %v", err))
+				sm.uiHandler.PrintError(fmt.Errorf("failed to open file: %v", err))
+				return
+			}
+			defer f.Close()
+
+			// Read at most 512 bytes for MIME sniffing without buffering the whole file in RAM.
+			var sniff [512]byte
+			n, readErr := io.ReadFull(f, sniff[:])
+			if readErr != nil && readErr != io.EOF && readErr != io.ErrUnexpectedEOF {
+				sm.uiHandler.PrintError(fmt.Errorf("failed to read file header: %v", readErr))
+				return
+			}
+			if _, err := f.Seek(0, io.SeekStart); err != nil {
+				sm.uiHandler.PrintError(fmt.Errorf("failed to seek file: %v", err))
 				return
 			}
 
 			// CQ-4: Auto-detect MIME type from file content and extension
-			detectedMIME := detectMIME(filePath, data)
+			detectedMIME := detectMIME(filePath, sniff[:n])
 
 			// Map command to correct media type for upload
 			mediaTypes := map[string]whatsmeow.MediaType{
@@ -101,10 +115,14 @@ func sendMediaFile(sm *SessionManager, client *whatsmeow.Client, receiver, cmdNa
 			mediaType := mediaTypes[cmdName]
 
 			var msg *waProto.Message
-			uploaded, err := client.Upload(context.Background(), data, mediaType)
+			uploaded, err := client.UploadReader(sm.rootContext(), f, nil, mediaType)
 			if err != nil {
 				sm.uiHandler.PrintError(fmt.Errorf("failed to upload: %v", err))
 				return
+			}
+			fileLen := uploaded.FileLength
+			if fileLen == 0 {
+				fileLen = uint64(fi.Size())
 			}
 
 			switch cmdName {
@@ -117,7 +135,7 @@ func sendMediaFile(sm *SessionManager, client *whatsmeow.Client, receiver, cmdNa
 						Mimetype:      proto.String(detectedMIME),
 						FileEncSHA256: uploaded.FileEncSHA256,
 						FileSHA256:    uploaded.FileSHA256,
-						FileLength:    proto.Uint64(uint64(len(data))),
+						FileLength:    proto.Uint64(fileLen),
 					},
 				}
 			case "sendvideo":
@@ -129,7 +147,7 @@ func sendMediaFile(sm *SessionManager, client *whatsmeow.Client, receiver, cmdNa
 						Mimetype:      proto.String(detectedMIME),
 						FileEncSHA256: uploaded.FileEncSHA256,
 						FileSHA256:    uploaded.FileSHA256,
-						FileLength:    proto.Uint64(uint64(len(data))),
+						FileLength:    proto.Uint64(fileLen),
 					},
 				}
 			case "sendaudio":
@@ -141,7 +159,7 @@ func sendMediaFile(sm *SessionManager, client *whatsmeow.Client, receiver, cmdNa
 						Mimetype:      proto.String(detectedMIME),
 						FileEncSHA256: uploaded.FileEncSHA256,
 						FileSHA256:    uploaded.FileSHA256,
-						FileLength:    proto.Uint64(uint64(len(data))),
+						FileLength:    proto.Uint64(fileLen),
 						PTT:           proto.Bool(true),
 					},
 				}
@@ -154,7 +172,7 @@ func sendMediaFile(sm *SessionManager, client *whatsmeow.Client, receiver, cmdNa
 						Mimetype:      proto.String(detectedMIME),
 						FileEncSHA256: uploaded.FileEncSHA256,
 						FileSHA256:    uploaded.FileSHA256,
-						FileLength:    proto.Uint64(uint64(len(data))),
+						FileLength:    proto.Uint64(fileLen),
 						FileName:      proto.String(filepath.Base(filePath)),
 					},
 				}
@@ -222,6 +240,7 @@ func (sm *SessionManager) storeSentMedia(client *whatsmeow.Client, chatID string
 	isCurrent := sm.currentReceiver == chatID
 	sm.mu.RUnlock()
 	if isCurrent {
+		newMsg.MediaProto = nil // UI never needs raw media protobufs in memory
 		sm.uiHandler.NewMessage(newMsg)
 	}
 }

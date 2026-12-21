@@ -16,6 +16,7 @@ import (
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/appstate"
 	waProto "go.mau.fi/whatsmeow/binary/proto"
+	"go.mau.fi/whatsmeow/proto/waHistorySync"
 	"go.mau.fi/whatsmeow/store/sqlstore"
 )
 
@@ -53,9 +54,11 @@ type SessionManager struct {
 	// Root context for work that outlives a command: downloads, backlog
 	// requests and polling, revoke requests. Cancelled by Shutdown. Created
 	// lazily (rootContext) so test SessionManagers built without Init work.
-	ctxOnce    sync.Once
-	rootCtx    context.Context
-	rootCancel context.CancelFunc
+	ctxOnce         sync.Once
+	rootCtx         context.Context
+	rootCancel      context.CancelFunc
+	historySyncOnce sync.Once
+	historyQueue    chan *waHistorySync.HistorySync
 
 	// Test seams; nil in production. Set before use, never mutated afterwards.
 	lidMapperOverride    lidMapper                                                 // replaces client.Store.LIDs

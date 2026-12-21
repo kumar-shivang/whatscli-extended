@@ -64,7 +64,7 @@ func (eh *eventHandler) Handle(evt interface{}) {
 	case *events.AppStateSyncComplete:
 		eh.handleAppStateSyncComplete(v)
 	case *events.HistorySync:
-		go eh.sm.processHistorySync(v.Data)
+		eh.sm.enqueueHistorySync(v.Data)
 	}
 }
 
