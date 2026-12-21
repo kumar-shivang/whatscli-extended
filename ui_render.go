@@ -95,12 +95,15 @@ func displayName(name string) string {
 	if name == "" {
 		return ""
 	}
-	// Fast path: already trimmed, no control chars, no double spaces, no 0xF0.
+	// Fast path: printable ASCII, already trimmed, no double spaces.
+	// Any non-ASCII byte falls through to full Unicode normalization so
+	// characters like U+2003 (em space), U+3000 (ideographic space), and
+	// skin tone modifiers are normalized identically.
 	clean := true
 	prevSpace := true // treat leading space as dirty
 	for i := 0; i < len(name); i++ {
 		b := name[i]
-		if b == 0xF0 || b < 0x20 || b == 0x7F || b >= 0xC2 && b <= 0xDF {
+		if b < 0x20 || b > 0x7E {
 			clean = false
 			break
 		}

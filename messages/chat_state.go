@@ -92,23 +92,16 @@ func (sm *SessionManager) markChatAsRead(jidStr string) {
 		return
 	}
 
-	// Load only the newest 50 incoming message keys (avoids scanning the whole chat).
-	keys, err := sm.db.GetRecentIncomingKeys(jidStr, 50)
-	if err != nil || len(keys) == 0 {
+	// Load up to 50 newest incoming message IDs from the latest sender
+	// without scanning the full chat or loading bodies/media blobs.
+	senderStr, rawIDs, err := sm.db.GetRecentIncomingIDsForLatestSender(jidStr, 50)
+	if err != nil || len(rawIDs) == 0 {
 		return
 	}
-
-	// Collect unread message IDs (all must be from the same sender for MarkRead)
-	var ids []types.MessageID
-	var lastSender types.JID
-	for _, k := range keys {
-		sender, _ := types.ParseJID(k.ContactID)
-		if len(ids) == 0 {
-			lastSender = sender
-		}
-		if sender == lastSender {
-			ids = append(ids, k.ID)
-		}
+	lastSender, _ := types.ParseJID(senderStr)
+	ids := make([]types.MessageID, len(rawIDs))
+	for i, id := range rawIDs {
+		ids[i] = id
 	}
 
 	if len(ids) == 0 {

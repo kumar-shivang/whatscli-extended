@@ -65,7 +65,8 @@ func (sm *SessionManager) loadRecentChats() {
 // without messages only refresh the name of a chat that already exists, so no
 // empty rows appear (isEmptyChat, DeleteEmptyConversations).
 func (sm *SessionManager) importContacts(contacts map[types.JID]types.ContactInfo, groupNames map[string]string) {
-	var toUpsert []Conversation
+	var nameUpdates []Conversation
+	var newGroups []Conversation
 	for jid, contact := range contacts {
 		if !contact.Found {
 			continue
@@ -113,12 +114,10 @@ func (sm *SessionManager) importContacts(contacts map[types.JID]types.ContactInf
 			existingConv = sm.convByJID[jid.String()]
 		}
 
-		var pending *Conversation
 		if existingConv != nil {
 			if name != "" && existingConv.Name != name {
 				existingConv.Name = name
-				c := *existingConv
-				pending = &c
+				nameUpdates = append(nameUpdates, *existingConv)
 			}
 		} else if isGroup {
 			newConv := &Conversation{
@@ -131,16 +130,11 @@ func (sm *SessionManager) importContacts(contacts map[types.JID]types.ContactInf
 			}
 			heap.Push(&sm.priorityQueue, newConv)
 			sm.convByJID[newConv.JID] = newConv
-			c := *newConv
-			pending = &c
+			newGroups = append(newGroups, *newConv)
 		}
 		sm.mu.Unlock()
-
-		if pending != nil {
-			toUpsert = append(toUpsert, *pending)
-		}
 	}
-	if err := sm.db.UpsertConversations(toUpsert); err != nil {
+	if err := sm.db.ApplyContactImportUpdates(nameUpdates, newGroups); err != nil {
 		sm.uiHandler.PrintError(fmt.Errorf("upsert conversations: %v", err))
 	}
 }

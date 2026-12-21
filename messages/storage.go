@@ -3,6 +3,7 @@
 package messages
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -325,7 +326,9 @@ func addMessageExec(exec sqlExecer, msg Message) (StoreResult, error) {
 
 // RaiseMessageStatus raises the status of our own messages ids to status
 // where it is lower. It returns the chats of the messages it changed and the
-// ids that are not stored (yet).
+// ids that are not stored (yet). Uses BEGIN IMMEDIATE so SQLite acquires the
+// write lock before reading and cannot fail with SQLITE_BUSY_SNAPSHOT under
+// concurrent WAL writes.
 func (md *MessageDatabase) RaiseMessageStatus(ids []string, status int) (chats, missing []string, err error) {
 	if md.db == nil {
 		return nil, nil, fmt.Errorf("database not initialized")
@@ -333,21 +336,28 @@ func (md *MessageDatabase) RaiseMessageStatus(ids []string, status int) (chats, 
 	if len(ids) == 0 {
 		return nil, nil, nil
 	}
-	tx, err := md.db.Begin()
+	ctx := context.Background()
+	conn, err := md.db.Conn(ctx)
 	if err != nil {
+		return nil, nil, fmt.Errorf("failed to acquire db connection: %w", err)
+	}
+	defer conn.Close()
+
+	if _, err = conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
 		return nil, nil, fmt.Errorf("failed to begin status update transaction: %w", err)
 	}
+	committed := false
 	defer func() {
-		if err != nil {
-			_ = tx.Rollback()
+		if !committed {
+			_, _ = conn.ExecContext(ctx, "ROLLBACK")
 		}
 	}()
-	selStmt, err := tx.Prepare(`SELECT chat_id, from_me, COALESCE(status, 0) FROM messages WHERE id = ?`)
+	selStmt, err := conn.PrepareContext(ctx, `SELECT chat_id, from_me, COALESCE(status, 0) FROM messages WHERE id = ?`)
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to prepare status select: %w", err)
 	}
 	defer selStmt.Close()
-	updStmt, err := tx.Prepare(`UPDATE messages SET status = ? WHERE id = ? AND from_me = 1 AND COALESCE(status, 0) < ?`)
+	updStmt, err := conn.PrepareContext(ctx, `UPDATE messages SET status = ? WHERE id = ? AND from_me = 1 AND COALESCE(status, 0) < ?`)
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to prepare status update: %w", err)
 	}
@@ -358,31 +368,30 @@ func (md *MessageDatabase) RaiseMessageStatus(ids []string, status int) (chats, 
 		var chat string
 		var fromMe bool
 		var old int
-		err = selStmt.QueryRow(id).Scan(&chat, &fromMe, &old)
-		if err == sql.ErrNoRows {
+		scanErr := selStmt.QueryRowContext(ctx, id).Scan(&chat, &fromMe, &old)
+		if scanErr == sql.ErrNoRows {
 			missing = append(missing, id)
-			err = nil
 			continue
 		}
-		if err != nil {
-			return chats, missing, fmt.Errorf("failed to read message status: %w", err)
+		if scanErr != nil {
+			return chats, missing, fmt.Errorf("failed to read message status: %w", scanErr)
 		}
 		if !fromMe || old >= status {
 			continue
 		}
-		res, execErr := updStmt.Exec(status, id, status)
+		res, execErr := updStmt.ExecContext(ctx, status, id, status)
 		if execErr != nil {
-			err = execErr
-			return chats, missing, fmt.Errorf("failed to update message status: %w", err)
+			return chats, missing, fmt.Errorf("failed to update message status: %w", execErr)
 		}
 		if n, _ := res.RowsAffected(); n > 0 && !seen[chat] {
 			seen[chat] = true
 			chats = append(chats, chat)
 		}
 	}
-	if err = tx.Commit(); err != nil {
+	if _, err = conn.ExecContext(ctx, "COMMIT"); err != nil {
 		return chats, missing, fmt.Errorf("failed to commit message status updates: %w", err)
 	}
+	committed = true
 	return chats, missing, nil
 }
 
@@ -463,44 +472,50 @@ func (md *MessageDatabase) GetMessagesSince(chatId string, since uint64) ([]Mess
 	return collectMessages(rows)
 }
 
-// messageKey holds only the ID and sender of a message for read-receipt batching.
-type messageKey struct {
-	ID        string
-	ContactID string
-}
-
-// GetRecentIncomingKeys returns up to limit newest incoming (from_me = 0)
-// message IDs and senders for a chat, newest first, without loading message
-// bodies or media blobs.
-func (md *MessageDatabase) GetRecentIncomingKeys(chatId string, limit int) ([]messageKey, error) {
+// GetRecentIncomingIDsForLatestSender finds the sender of the newest incoming
+// (from_me = 0) message in chatId and returns up to limit newest incoming
+// message IDs from that sender, without loading message bodies or media blobs.
+func (md *MessageDatabase) GetRecentIncomingIDsForLatestSender(chatId string, limit int) (sender string, ids []string, err error) {
 	if md.db == nil {
-		return nil, fmt.Errorf("database not initialized")
+		return "", nil, fmt.Errorf("database not initialized")
 	}
 	if limit <= 0 {
-		return nil, nil
+		return "", nil, nil
 	}
-	rows, err := md.db.Query(`
-		SELECT id, contact_id
+	err = md.db.QueryRow(`
+		SELECT contact_id
 		FROM messages
 		WHERE chat_id = ? AND from_me = 0
-		ORDER BY timestamp DESC LIMIT ?`, chatId, limit)
+		ORDER BY timestamp DESC LIMIT 1`, chatId).Scan(&sender)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil, nil
+	}
 	if err != nil {
-		return nil, fmt.Errorf("failed to query recent incoming messages: %w", err)
+		return "", nil, fmt.Errorf("failed to query latest incoming sender: %w", err)
+	}
+
+	rows, err := md.db.Query(`
+		SELECT id
+		FROM messages
+		WHERE chat_id = ? AND from_me = 0 AND contact_id = ?
+		ORDER BY timestamp DESC LIMIT ?`, chatId, sender, limit)
+	if err != nil {
+		return "", nil, fmt.Errorf("failed to query recent incoming message ids: %w", err)
 	}
 	defer rows.Close()
 
-	keys := make([]messageKey, 0)
+	ids = make([]string, 0)
 	for rows.Next() {
-		var k messageKey
-		if err := rows.Scan(&k.ID, &k.ContactID); err != nil {
-			return keys, fmt.Errorf("failed to scan message key: %w", err)
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return sender, ids, fmt.Errorf("failed to scan message id: %w", err)
 		}
-		keys = append(keys, k)
+		ids = append(ids, id)
 	}
 	if err := rows.Err(); err != nil {
-		return keys, fmt.Errorf("error iterating message keys: %w", err)
+		return sender, ids, fmt.Errorf("error iterating message ids: %w", err)
 	}
-	return keys, nil
+	return sender, ids, nil
 }
 
 // CountMessages returns the number of stored messages for a chat.
@@ -607,6 +622,59 @@ func (md *MessageDatabase) GetLatestMessage(chatId string) (msg Message, found b
 		return Message{}, false, err
 	}
 	return msgs[0], true, nil
+}
+
+// ApplyContactImportUpdates updates names of existing conversations (using
+// ON CONFLICT(jid) DO UPDATE SET name=excluded.name so concurrent preview,
+// timestamp, unread, pinned, and archived updates are never clobbered) and
+// inserts new conversations with INSERT OR IGNORE, all in one transaction.
+func (md *MessageDatabase) ApplyContactImportUpdates(nameUpdates []Conversation, newConvs []Conversation) error {
+	if len(nameUpdates) == 0 && len(newConvs) == 0 {
+		return nil
+	}
+	if md.db == nil {
+		return fmt.Errorf("database not initialized")
+	}
+	tx, err := md.db.Begin()
+	if err != nil {
+		return fmt.Errorf("failed to begin contact import transaction: %w", err)
+	}
+	if len(nameUpdates) > 0 {
+		updStmt, err := tx.Prepare(`
+		INSERT INTO conversations (jid, name, last_msg_time, preview, unread, is_pinned, is_archived)
+		VALUES (?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(jid) DO UPDATE SET name = excluded.name`)
+		if err != nil {
+			_ = tx.Rollback()
+			return fmt.Errorf("failed to prepare conversation name update: %w", err)
+		}
+		for _, c := range nameUpdates {
+			if _, err := updStmt.Exec(c.JID, c.Name, c.LastMsgTime, c.Preview, c.Unread, c.IsPinned, c.IsArchived); err != nil {
+				_ = updStmt.Close()
+				_ = tx.Rollback()
+				return fmt.Errorf("failed to update conversation name %s: %w", c.JID, err)
+			}
+		}
+		_ = updStmt.Close()
+	}
+	if len(newConvs) > 0 {
+		insStmt, err := tx.Prepare(`
+		INSERT OR IGNORE INTO conversations (jid, name, last_msg_time, preview, unread, is_pinned, is_archived)
+		VALUES (?, ?, ?, ?, ?, ?, ?)`)
+		if err != nil {
+			_ = tx.Rollback()
+			return fmt.Errorf("failed to prepare conversation insert: %w", err)
+		}
+		for _, c := range newConvs {
+			if _, err := insStmt.Exec(c.JID, c.Name, c.LastMsgTime, c.Preview, c.Unread, c.IsPinned, c.IsArchived); err != nil {
+				_ = insStmt.Close()
+				_ = tx.Rollback()
+				return fmt.Errorf("failed to insert conversation %s: %w", c.JID, err)
+			}
+		}
+		_ = insStmt.Close()
+	}
+	return tx.Commit()
 }
 
 // UpsertConversations updates or inserts multiple conversations in a single transaction.

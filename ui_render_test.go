@@ -101,3 +101,24 @@ func TestFormatRelativeTime_DifferentYear(t *testing.T) {
 		t.Errorf("expected %q, got %q", expected, got)
 	}
 }
+
+func TestDisplayName_UnicodeWhitespace(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{"Alice", "Alice"},
+		{"Alice Smith", "Alice Smith"},
+		{"  Alice   Smith  ", "Alice Smith"},
+		{"Alice\u2003Smith", "Alice Smith"}, // em space
+		{"Alice\u3000Smith", "Alice Smith"}, // ideographic space
+		{"Alice\n\tSmith", "Alice Smith"},
+		{"Alice 👍\U0001F3FD", "Alice 👍"}, // drops skin tone modifier
+		{"", ""},
+	}
+	for _, tc := range cases {
+		if got := displayName(tc.in); got != tc.want {
+			t.Errorf("displayName(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
