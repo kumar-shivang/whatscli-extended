@@ -558,6 +558,59 @@ func (md *MessageDatabase) GetLatestMessages(chatId string, limit int) ([]Messag
 	return msgs, nil
 }
 
+// GetMessagesBeforeKey returns up to limit messages strictly before
+// (beforeTS, beforeID) for keyset pagination, ordered oldest-first and
+// omitting media_proto blobs.
+func (md *MessageDatabase) GetMessagesBeforeKey(chatId string, beforeTS uint64, beforeID string, limit int) ([]Message, error) {
+	if md.db == nil {
+		return nil, fmt.Errorf("database not initialized")
+	}
+	if limit <= 0 {
+		return []Message{}, nil
+	}
+	rows, err := md.db.Query(`
+		SELECT `+displayMessageColumns+`
+		FROM messages
+		WHERE chat_id = ? AND (timestamp < ? OR (timestamp = ? AND id < ?))
+		ORDER BY timestamp DESC, id DESC
+		LIMIT ?`, chatId, beforeTS, beforeTS, beforeID, limit)
+	if err != nil {
+		return nil, fmt.Errorf("failed to query messages before key: %w", err)
+	}
+	defer rows.Close()
+	msgs, err := collectMessages(rows)
+	if err != nil {
+		return msgs, err
+	}
+	for i, j := 0, len(msgs)-1; i < j; i, j = i+1, j-1 {
+		msgs[i], msgs[j] = msgs[j], msgs[i]
+	}
+	return msgs, nil
+}
+
+// GetMessagesAfterKey returns up to limit messages strictly after
+// (afterTS, afterID) for keyset pagination, ordered oldest-first and omitting
+// media_proto blobs.
+func (md *MessageDatabase) GetMessagesAfterKey(chatId string, afterTS uint64, afterID string, limit int) ([]Message, error) {
+	if md.db == nil {
+		return nil, fmt.Errorf("database not initialized")
+	}
+	if limit <= 0 {
+		return []Message{}, nil
+	}
+	rows, err := md.db.Query(`
+		SELECT `+displayMessageColumns+`
+		FROM messages
+		WHERE chat_id = ? AND (timestamp > ? OR (timestamp = ? AND id > ?))
+		ORDER BY timestamp ASC, id ASC
+		LIMIT ?`, chatId, afterTS, afterTS, afterID, limit)
+	if err != nil {
+		return nil, fmt.Errorf("failed to query messages after key: %w", err)
+	}
+	defer rows.Close()
+	return collectMessages(rows)
+}
+
 // GetMessagesSince returns a chat's messages at or after since, oldest first.
 // It omits media_proto blobs, which are loaded on demand by GetMessage.
 func (md *MessageDatabase) GetMessagesSince(chatId string, since uint64) ([]Message, error) {
