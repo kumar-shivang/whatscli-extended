@@ -122,8 +122,9 @@ func (sm *SessionManager) Init(handler UiMessageHandler) error {
 	sm.initNotifications()
 
 	// Remove temp files left by downloads cut short by quitting (row 11)
-	// in the background so startup does not block on disk I/O.
-	go sweepDownloadFolders(config.Config.General.DownloadPath, config.Config.General.PreviewPath)
+	// synchronously before downloads can start, so an active .part file is
+	// never deleted mid-download.
+	sweepDownloadFolders(config.Config.General.DownloadPath, config.Config.General.PreviewPath)
 	return nil
 }
 
