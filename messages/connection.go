@@ -56,6 +56,24 @@ func (sm *SessionManager) getConnection() (*whatsmeow.Client, error) {
 	return sm.client, nil
 }
 
+// closeClientAndContainer detaches the current client and SQL store container
+// under sm.mu, then disconnects and closes them outside the lock so reconnects
+// do not leak SQLite handles.
+func (sm *SessionManager) closeClientAndContainer() {
+	sm.mu.Lock()
+	client := sm.client
+	container := sm.container
+	sm.client = nil
+	sm.container = nil
+	sm.mu.Unlock()
+	if client != nil && client.IsConnected() {
+		client.Disconnect()
+	}
+	if container != nil {
+		_ = container.Close()
+	}
+}
+
 // getClient safely returns the current client pointer under a read lock.
 func (sm *SessionManager) getClient() *whatsmeow.Client {
 	sm.mu.RLock()
@@ -66,10 +84,8 @@ func (sm *SessionManager) getClient() *whatsmeow.Client {
 // login logs in the user. It tries to see if a session already exists. If not,
 // tries to create a new one using qr scanned on the terminal.
 func (sm *SessionManager) login() error {
-	// Clear any existing connection for retry
-	sm.mu.Lock()
-	sm.client = nil
-	sm.mu.Unlock()
+	// Clear and close any existing connection/container before retry.
+	sm.closeClientAndContainer()
 
 	client, err := sm.getConnection()
 	if err != nil {
@@ -118,11 +134,8 @@ func (sm *SessionManager) loginWithConnection(client *whatsmeow.Client) error {
 				return fmt.Errorf("failed to clear expired session: %v", err)
 			}
 
-			// Recreate the client — set nil under lock, then call
-			// getConnection which acquires its own lock
-			sm.mu.Lock()
-			sm.client = nil
-			sm.mu.Unlock()
+			// Recreate the client and close the previous SQL store container.
+			sm.closeClientAndContainer()
 
 			client, err = sm.getConnection()
 			if err != nil {
@@ -285,6 +298,7 @@ func (sm *SessionManager) scheduleReconnect() {
 
 // logout logs out the user, deletes session file.
 func (sm *SessionManager) logout() error {
+	// Capture and clear client/container under lock
 	sm.mu.Lock()
 	sm.loggedOut = true // suppress auto-reconnect
 	if sm.client == nil {
@@ -293,10 +307,10 @@ func (sm *SessionManager) logout() error {
 		sm.uiHandler.PrintText("Already logged out")
 		return nil
 	}
-
-	// Capture and clear client under lock
 	client := sm.client
+	container := sm.container
 	sm.client = nil
+	sm.container = nil
 	sm.mu.Unlock()
 
 	// Disconnect + delete session outside lock (avoids blocking other goroutines)
@@ -309,6 +323,9 @@ func (sm *SessionManager) logout() error {
 		if err != nil {
 			sm.uiHandler.PrintText("Warning: Couldn't properly remove session: " + err.Error())
 		}
+	}
+	if container != nil {
+		_ = container.Close()
 	}
 
 	sm.uiHandler.PrintText("Successfully logged out")

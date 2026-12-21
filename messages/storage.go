@@ -25,13 +25,27 @@ func (md *MessageDatabase) Init() error {
 	if err != nil {
 		return fmt.Errorf("failed to open metadata db: %w", err)
 	}
+	db.SetMaxOpenConns(4)
+	db.SetMaxIdleConns(2)
 	return md.InitWithDB(db)
 }
+
+// schemaVersion is bumped whenever InitWithDB adds or alters columns/indexes.
+const schemaVersion = 1
 
 // InitWithDB initializes the database schema using the provided *sql.DB.
 // This allows tests to inject an in-memory SQLite instance.
 func (md *MessageDatabase) InitWithDB(db *sql.DB) error {
 	md.db = db
+
+	// Skip repeated ALTER TABLE attempts once the DB is at schemaVersion.
+	var ver int
+	if err := md.db.QueryRow("PRAGMA user_version").Scan(&ver); err != nil {
+		return fmt.Errorf("failed to read schema user_version: %w", err)
+	}
+	if ver >= schemaVersion {
+		return nil
+	}
 
 	_, err := md.db.Exec(`
 	CREATE TABLE IF NOT EXISTS conversations (
@@ -107,6 +121,9 @@ func (md *MessageDatabase) InitWithDB(db *sql.DB) error {
 		}
 	}
 
+	if _, err := md.db.Exec(fmt.Sprintf("PRAGMA user_version = %d", schemaVersion)); err != nil {
+		return fmt.Errorf("failed to set schema user_version: %w", err)
+	}
 	return nil
 }
 
@@ -510,6 +527,35 @@ func (md *MessageDatabase) NthTimestampBefore(chatId string, before uint64, n in
 		return 0, fmt.Errorf("failed to page messages: %w", err)
 	}
 	return ts, nil
+}
+
+// GetLatestMessages returns up to limit newest messages for chatId, ordered
+// oldest-first, omitting media_proto blobs. Uses a single indexed query.
+func (md *MessageDatabase) GetLatestMessages(chatId string, limit int) ([]Message, error) {
+	if md.db == nil {
+		return nil, fmt.Errorf("database not initialized")
+	}
+	if limit <= 0 {
+		return []Message{}, nil
+	}
+	rows, err := md.db.Query(`
+		SELECT `+displayMessageColumns+`
+		FROM messages
+		WHERE chat_id = ?
+		ORDER BY timestamp DESC, id DESC
+		LIMIT ?`, chatId, limit)
+	if err != nil {
+		return nil, fmt.Errorf("failed to query latest messages: %w", err)
+	}
+	defer rows.Close()
+	msgs, err := collectMessages(rows)
+	if err != nil {
+		return msgs, err
+	}
+	for i, j := 0, len(msgs)-1; i < j; i, j = i+1, j-1 {
+		msgs[i], msgs[j] = msgs[j], msgs[i]
+	}
+	return msgs, nil
 }
 
 // GetMessagesSince returns a chat's messages at or after since, oldest first.

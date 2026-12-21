@@ -661,3 +661,46 @@ func TestGetRecentIncomingIDsForLatestSender_GroupChat(t *testing.T) {
 		t.Errorf("expected newest ID first (a-newest), got %q", ids[0])
 	}
 }
+
+func TestInitWithDB_SetsUserVersionAndIsIdempotent(t *testing.T) {
+	md := newTestDB(t)
+	var ver int
+	if err := md.db.QueryRow("PRAGMA user_version").Scan(&ver); err != nil {
+		t.Fatalf("read user_version: %v", err)
+	}
+	if ver != schemaVersion {
+		t.Fatalf("user_version = %d, want %d", ver, schemaVersion)
+	}
+	// Re-running InitWithDB should fast-return without error.
+	if err := md.InitWithDB(md.db); err != nil {
+		t.Fatalf("second InitWithDB failed: %v", err)
+	}
+}
+
+func TestGetLatestMessages_OrderAndLimit(t *testing.T) {
+	md := newTestDB(t)
+	chat := "latest@s.whatsapp.net"
+	for i := 0; i < 10; i++ {
+		addTestMsg(t, md, Message{
+			Id:         fmt.Sprintf("m-%d", i),
+			ChatId:     chat,
+			Timestamp:  uint64(1000 + i),
+			Text:       fmt.Sprintf("msg %d", i),
+			MediaKind:  "image",
+			MediaProto: []byte{1, 2},
+		})
+	}
+	got, err := md.GetLatestMessages(chat, 3)
+	if err != nil {
+		t.Fatalf("GetLatestMessages error: %v", err)
+	}
+	if len(got) != 3 {
+		t.Fatalf("got %d messages, want 3", len(got))
+	}
+	if got[0].Id != "m-7" || got[1].Id != "m-8" || got[2].Id != "m-9" {
+		t.Errorf("unexpected order: %v", msgIDs(got))
+	}
+	if got[0].MediaProto != nil {
+		t.Errorf("expected media_proto omitted from GetLatestMessages")
+	}
+}
