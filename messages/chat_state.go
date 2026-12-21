@@ -21,7 +21,17 @@ import (
 // setCurrentReceiver sets the currently selected chat and refreshes the
 // message view. Automatically marks the chat as read in the background.
 func (sm *SessionManager) setCurrentReceiver(id string) {
-	anchor := sm.openViewAnchor(id) // DB read, outside sm.mu
+	// Fetch the initial page in a single indexed query instead of
+	// NthTimestampBefore + GetMessagesSince.
+	screen, err := sm.db.GetLatestMessages(id, chatPageSize)
+	if err != nil {
+		sm.uiHandler.PrintError(fmt.Errorf("failed to load messages: %v", err))
+		screen = []Message{}
+	}
+	var anchor uint64
+	if len(screen) == chatPageSize {
+		anchor = screen[0].Timestamp
+	}
 	sm.mu.Lock()
 	sm.currentReceiver = id
 	sm.viewAnchor = anchor
@@ -31,7 +41,7 @@ func (sm *SessionManager) setCurrentReceiver(id string) {
 		hasUnread = true
 	}
 	sm.mu.Unlock()
-	screen := sm.getMessages(id)
+	sm.labelSenders(screen)
 	sm.uiHandler.NewScreen(screen)
 
 	// Auto-mark as read in background (like WhatsApp Web)
@@ -178,10 +188,15 @@ func (sm *SessionManager) getMessages(wid string) []Message {
 	sm.mu.RLock()
 	open, anchor := sm.currentReceiver == wid, sm.viewAnchor
 	sm.mu.RUnlock()
-	if !open {
-		anchor = sm.openViewAnchor(wid)
+	var (
+		msgs []Message
+		err  error
+	)
+	if open {
+		msgs, err = sm.db.GetMessagesSince(wid, anchor)
+	} else {
+		msgs, err = sm.db.GetLatestMessages(wid, chatPageSize)
 	}
-	msgs, err := sm.db.GetMessagesSince(wid, anchor)
 	if err != nil {
 		sm.uiHandler.PrintError(fmt.Errorf("failed to load messages: %v", err))
 		return []Message{}

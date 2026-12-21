@@ -121,7 +121,9 @@ func (sm *SessionManager) Init(handler UiMessageHandler) error {
 	sm.eventHandler = &eventHandler{sm: sm}
 	sm.initNotifications()
 
-	// Remove temp files left by downloads cut short by quitting (row 11).
+	// Remove temp files left by downloads cut short by quitting (row 11)
+	// synchronously before downloads can start, so an active .part file is
+	// never deleted mid-download.
 	sweepDownloadFolders(config.Config.General.DownloadPath, config.Config.General.PreviewPath)
 	return nil
 }
@@ -225,11 +227,8 @@ func (sm *SessionManager) Shutdown() {
 	}
 	sm.mu.Unlock()
 
-	// Disconnect is handled by the runManager loop via channel close,
-	// but we can ensure it here too just in case
-	if client := sm.getClient(); client != nil && client.IsConnected() {
-		client.Disconnect()
-	}
+	// Disconnect and close the whatsmeow SQL store container cleanly.
+	sm.closeClientAndContainer()
 
 	// Stop accepting new history sync events and drain already-queued ones
 	// before closing SQLite, because whatsmeow may already have removed the
