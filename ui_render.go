@@ -340,10 +340,6 @@ func RenderChatTable() {
 		ctx.GroupTable.SetOffset(offG, 0)
 	}()
 
-	ctx.StatusTable.Clear()
-	ctx.ChatTable.Clear()
-	ctx.GroupTable.Clear()
-
 	sIdx := 0
 	cIdx := 0
 	gIdx := 0
@@ -370,51 +366,31 @@ func RenderChatTable() {
 			name = "📌 " + name
 		}
 
-		cell := tview.NewTableCell(name).
-			SetReference(conv).
-			SetExpansion(1).
-			SetMaxWidth(nameWidth).
-			SetSelectable(true)
-
-		// Time cell (right-aligned, dim) with the unread count in front
-		tsCell := tview.NewTableCell(timeTexts[i]).
-			SetAlign(tview.AlignRight).
-			SetSelectable(true).
-			SetExpansion(0)
-
-		// Color & Split
+		// Color & Split (reusing existing table cells in place)
 		if conv.JID == messages.STATUSSUFFIX {
-			// Status
-			cell.SetTextColor(tcell.ColorYellow) // Distinct color
-			tsCell.SetTextColor(tcell.ColorDimGray)
-			ctx.StatusTable.SetCell(sIdx, 0, cell)
-			ctx.StatusTable.SetCell(sIdx, 1, tsCell)
+			upsertTableRow(ctx.StatusTable, sIdx, name, conv, nameWidth, tcell.ColorYellow, timeTexts[i])
 			if conv.JID == selectedStatusJID {
 				newRowS = sIdx
 			}
 			sIdx++
 		} else if strings.HasSuffix(conv.JID, messages.GROUPSUFFIX) {
-			// Group
-			cell.SetTextColor(tcell.ColorNames[config.Config.Colors.ListGroup])
-			tsCell.SetTextColor(tcell.ColorDimGray)
-			ctx.GroupTable.SetCell(gIdx, 0, cell)
-			ctx.GroupTable.SetCell(gIdx, 1, tsCell)
+			upsertTableRow(ctx.GroupTable, gIdx, name, conv, nameWidth, tcell.ColorNames[config.Config.Colors.ListGroup], timeTexts[i])
 			if conv.JID == selectedGroupJID {
 				newRowG = gIdx
 			}
 			gIdx++
 		} else {
-			// Contact
-			cell.SetTextColor(tcell.ColorNames[config.Config.Colors.ListContact])
-			tsCell.SetTextColor(tcell.ColorDimGray)
-			ctx.ChatTable.SetCell(cIdx, 0, cell)
-			ctx.ChatTable.SetCell(cIdx, 1, tsCell)
+			upsertTableRow(ctx.ChatTable, cIdx, name, conv, nameWidth, tcell.ColorNames[config.Config.Colors.ListContact], timeTexts[i])
 			if conv.JID == selectedChatJID {
 				newRowC = cIdx
 			}
 			cIdx++
 		}
 	}
+
+	trimTableRows(ctx.StatusTable, sIdx)
+	trimTableRows(ctx.ChatTable, cIdx)
+	trimTableRows(ctx.GroupTable, gIdx)
 
 	// Restore selection — guard prevents SetSelectionChangedFunc from
 	// firing SetDisplayedChat during this programmatic Select().
@@ -431,6 +407,48 @@ func RenderChatTable() {
 		ctx.GroupTable.Select(newRowG, 0)
 	}
 	ctx.RenderingList = false
+}
+
+// upsertTableRow updates row's existing cells in place when present, avoiding
+// full table Clear() and per-row cell reallocations on every chat list refresh.
+func upsertTableRow(table *tview.Table, row int, name string, conv *messages.Conversation, nameWidth int, nameColor tcell.Color, timeText string) {
+	if row < table.GetRowCount() {
+		nameCell := table.GetCell(row, 0)
+		tsCell := table.GetCell(row, 1)
+		if nameCell != nil && tsCell != nil {
+			if nameCell.Text != name {
+				nameCell.SetText(name)
+			}
+			nameCell.SetReference(conv).
+				SetMaxWidth(nameWidth).
+				SetTextColor(nameColor)
+			if tsCell.Text != timeText {
+				tsCell.SetText(timeText)
+			}
+			tsCell.SetTextColor(tcell.ColorDimGray)
+			return
+		}
+	}
+	cell := tview.NewTableCell(name).
+		SetReference(conv).
+		SetExpansion(1).
+		SetMaxWidth(nameWidth).
+		SetSelectable(true).
+		SetTextColor(nameColor)
+	tsCell := tview.NewTableCell(timeText).
+		SetAlign(tview.AlignRight).
+		SetSelectable(true).
+		SetExpansion(0).
+		SetTextColor(tcell.ColorDimGray)
+	table.SetCell(row, 0, cell)
+	table.SetCell(row, 1, tsCell)
+}
+
+// trimTableRows removes excess trailing rows after an incremental update.
+func trimTableRows(table *tview.Table, used int) {
+	for r := table.GetRowCount() - 1; r >= used; r-- {
+		table.RemoveRow(r)
+	}
 }
 
 // imageViewerTimeout bounds one run of show_command, so a hung viewer is

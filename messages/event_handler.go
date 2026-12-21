@@ -250,10 +250,17 @@ func (eh *eventHandler) processIncomingMessage(evt *events.Message, text, previe
 		return
 	}
 
-	// Resolve chat name BEFORE acquiring the write lock. getChatName()
-	// internally calls getClient() which acquires mu.RLock — calling it
-	// under mu.Lock would deadlock.
-	chatName := eh.sm.getChatName(chat)
+	// Reuse the existing conversation name when known so we skip getChatName()
+	// (which can trigger a group info or contact store lookup) on every message.
+	eh.sm.mu.RLock()
+	var chatName string
+	if existing := eh.sm.convByJID[chatJID]; existing != nil {
+		chatName = existing.Name
+	}
+	eh.sm.mu.RUnlock()
+	if chatName == "" || chatName == chat.User {
+		chatName = eh.sm.getChatName(chat)
+	}
 
 	// Update priority queue and conversation
 	eh.sm.mu.Lock()
@@ -299,6 +306,7 @@ func (eh *eventHandler) processIncomingMessage(evt *events.Message, text, previe
 
 	if isCurrent {
 		shown := []Message{msg}
+		shown[0].MediaProto = nil // UI never needs raw media protobufs in memory
 		eh.sm.labelSenders(shown)
 		eh.sm.uiHandler.NewMessage(shown[0])
 	}

@@ -6,12 +6,77 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/PalWorks/whatscli/config"
 	"github.com/PalWorks/whatscli/messages"
 	"github.com/gdamore/tcell/v2"
 	"github.com/rivo/tview"
 )
+
+// chatListCoalesceWindow bounds how frequently bursts of chat list updates
+// trigger a sort + RenderChatTable pass on the UI goroutine.
+const chatListCoalesceWindow = 60 * time.Millisecond
+
+type chatListCoalescer struct {
+	mu         sync.Mutex
+	window     time.Duration
+	pending    []*messages.Conversation
+	pendingSeq uint64
+	seq        uint64
+	appliedSeq uint64
+	timer      *time.Timer
+	flush      func([]*messages.Conversation, uint64)
+}
+
+func (c *chatListCoalescer) schedule(pq []*messages.Conversation) {
+	c.mu.Lock()
+	c.seq++
+	c.pending = pq
+	c.pendingSeq = c.seq
+	if c.timer == nil {
+		c.timer = time.AfterFunc(c.window, func() {
+			c.mu.Lock()
+			list := c.pending
+			rev := c.pendingSeq
+			c.pending = nil
+			c.timer = nil
+			c.mu.Unlock()
+			if list != nil && c.flush != nil {
+				c.flush(list, rev)
+			}
+		})
+	}
+	c.mu.Unlock()
+}
+
+// markApplied records rev if it is newer than the last applied revision and
+// returns false for stale snapshots delivered out of order.
+func (c *chatListCoalescer) markApplied(rev uint64) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if rev <= c.appliedSeq {
+		return false
+	}
+	c.appliedSeq = rev
+	return true
+}
+
+var chatListUpdates = &chatListCoalescer{
+	window: chatListCoalesceWindow,
+}
+
+func init() {
+	chatListUpdates.flush = func(pq []*messages.Conversation, rev uint64) {
+		ctx.App.QueueUpdateDraw(func() {
+			if !chatListUpdates.markApplied(rev) {
+				return
+			}
+			applyChatListUpdate(pq)
+		})
+	}
+}
 
 type UiHandler struct{}
 
@@ -90,42 +155,47 @@ func renderScreen(msgs []messages.Message) {
 	}
 }
 
-// UpdateChatList updates the table with the PriorityQueue content
+// UpdateChatList coalesces rapid chat list updates and renders the latest
+// snapshot on the UI goroutine.
 func (u UiHandler) UpdateChatList(pq []*messages.Conversation) {
-	go ctx.App.QueueUpdateDraw(func() {
-		// Update the store
-		ctx.AllChats = make([]*messages.Conversation, len(pq))
-		copy(ctx.AllChats, pq)
+	chatListUpdates.schedule(pq)
+}
 
-		// Sort the full list once
-		sort.Slice(ctx.AllChats, func(i, j int) bool {
-			a, b := ctx.AllChats[i], ctx.AllChats[j]
+// applyChatListUpdate replaces ctx.AllChats, sorts it, and incrementally
+// updates the chat tables. UI goroutine only.
+func applyChatListUpdate(pq []*messages.Conversation) {
+	// Update the store
+	ctx.AllChats = make([]*messages.Conversation, len(pq))
+	copy(ctx.AllChats, pq)
 
-			// Pinned check
-			if a.IsPinned && !b.IsPinned {
-				return true
-			}
-			if !a.IsPinned && b.IsPinned {
-				return false
-			}
+	// Sort the full list once
+	sort.Slice(ctx.AllChats, func(i, j int) bool {
+		a, b := ctx.AllChats[i], ctx.AllChats[j]
 
-			// Time check (descending)
-			return a.LastMsgTime > b.LastMsgTime
-		})
-
-		RenderChatTable()
-
-		// Fill the mute cache off this goroutine, then redraw once.
-		if ctx.SessionManager != nil {
-			ids := make([]string, len(pq))
-			for i, c := range pq {
-				ids[i] = c.JID
-			}
-			ctx.SessionManager.WarmMuteCache(ids, func() {
-				go ctx.App.QueueUpdateDraw(RenderChatTable)
-			})
+		// Pinned check
+		if a.IsPinned && !b.IsPinned {
+			return true
 		}
+		if !a.IsPinned && b.IsPinned {
+			return false
+		}
+
+		// Time check (descending)
+		return a.LastMsgTime > b.LastMsgTime
 	})
+
+	RenderChatTable()
+
+	// Fill the mute cache off this goroutine, then redraw once.
+	if ctx.SessionManager != nil {
+		ids := make([]string, len(pq))
+		for i, c := range pq {
+			ids[i] = c.JID
+		}
+		ctx.SessionManager.WarmMuteCache(ids, func() {
+			go ctx.App.QueueUpdateDraw(RenderChatTable)
+		})
+	}
 }
 
 // SetChats is a legacy no-op kept for UiMessageHandler interface compatibility.
