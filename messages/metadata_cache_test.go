@@ -72,3 +72,27 @@ func TestGetQuotePreviews_Batch(t *testing.T) {
 		t.Errorf("unexpected orig-2 preview: %+v", p)
 	}
 }
+
+func TestLabelSenders_FallbackKeyDoesNotCollide(t *testing.T) {
+	sm, _ := newTestSessionManager(t)
+	lid := "555@lid"
+	addTestMsg(t, sm.db, Message{
+		Id:           "q-empty",
+		ChatId:       "g@g.us",
+		ContactId:    lid,
+		ContactShort: "555", // bare number fallback
+		Timestamp:    100,
+		Text:         "original",
+	})
+	msgs := []Message{
+		{Id: "m1", ChatId: "g@g.us", ContactId: lid, ContactShort: "Eve", Timestamp: 101, Text: "hi"},
+		{Id: "m2", ChatId: "g@g.us", ContactId: "666@lid", ContactShort: "Bob", Timestamp: 102, Text: "reply", QuoteId: "q-empty"},
+	}
+	sm.labelSenders(msgs)
+	if msgs[0].ContactShort != "~Eve" {
+		t.Errorf("m1 ContactShort = %q, want ~Eve", msgs[0].ContactShort)
+	}
+	if msgs[1].QuoteName != "555" {
+		t.Errorf("m2 QuoteName = %q, want 555 (must not inherit m1's fallback)", msgs[1].QuoteName)
+	}
+}

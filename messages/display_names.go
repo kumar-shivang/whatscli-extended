@@ -106,10 +106,11 @@ func (sm *SessionManager) labelSenders(msgs []Message) {
 		if m.FromMe || m.ContactId == "" {
 			continue
 		}
-		label, ok := cache[m.ContactId]
+		key := m.ContactId + "\x00" + m.ContactShort
+		label, ok := cache[key]
 		if !ok {
 			label = sm.senderLabel(m.ContactId, m.ContactShort)
-			cache[m.ContactId] = label
+			cache[key] = label
 		}
 		m.ContactShort = label
 	}

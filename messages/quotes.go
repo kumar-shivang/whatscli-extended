@@ -92,14 +92,15 @@ func (sm *SessionManager) labelQuotesBatch(msgs []Message, senderCache map[strin
 		}
 	}
 	resolveSender := func(contactID, stored string) string {
+		key := contactID + "\x00" + stored
 		if senderCache != nil && contactID != "" {
-			if label, ok := senderCache[contactID]; ok {
+			if label, ok := senderCache[key]; ok {
 				return label
 			}
 		}
 		label := sm.senderLabel(contactID, stored)
 		if senderCache != nil && contactID != "" {
-			senderCache[contactID] = label
+			senderCache[key] = label
 		}
 		return label
 	}
