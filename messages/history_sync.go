@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"math"
 	"runtime"
+	"sync"
 
 	"go.mau.fi/whatsmeow/proto/waHistorySync"
 	"go.mau.fi/whatsmeow/proto/waWeb"
@@ -25,30 +26,75 @@ const (
 	historySyncQueueSize = 16
 )
 
+// initHistoryQueueLocked initializes the condvar while sm.historyMu is held.
+func (sm *SessionManager) initHistoryQueueLocked() {
+	if sm.historyCond == nil {
+		sm.historyCond = sync.NewCond(&sm.historyMu)
+	}
+}
+
 // enqueueHistorySync hands data to a single background writer goroutine so
 // concurrent HistorySync events do not pile up decoded protobufs in RAM.
+// It applies backpressure when the queue is full and returns without queuing
+// after Shutdown has called drainHistorySync.
 func (sm *SessionManager) enqueueHistorySync(data *waHistorySync.HistorySync) {
 	if data == nil {
 		return
 	}
-	sm.historySyncOnce.Do(func() {
-		sm.historyQueue = make(chan *waHistorySync.HistorySync, historySyncQueueSize)
-		go func() {
-			ctx := sm.rootContext()
-			for {
-				select {
-				case <-ctx.Done():
-					return
-				case d := <-sm.historyQueue:
-					sm.processHistorySync(d)
-				}
-			}
-		}()
-	})
-	select {
-	case sm.historyQueue <- data:
-	case <-sm.rootContext().Done():
+	sm.historyMu.Lock()
+	sm.initHistoryQueueLocked()
+	for len(sm.historyQueue) >= historySyncQueueSize && !sm.historyClosed {
+		sm.historyCond.Wait()
 	}
+	if sm.historyClosed {
+		sm.historyMu.Unlock()
+		return
+	}
+	sm.historyQueue = append(sm.historyQueue, data)
+	if !sm.historyWorkerStarted {
+		sm.historyWorkerStarted = true
+		sm.historyWG.Add(1)
+		go sm.runHistorySyncWorker()
+	}
+	sm.historyCond.Signal()
+	sm.historyMu.Unlock()
+}
+
+func (sm *SessionManager) runHistorySyncWorker() {
+	defer sm.historyWG.Done()
+	for {
+		sm.historyMu.Lock()
+		for len(sm.historyQueue) == 0 && !sm.historyClosed {
+			sm.historyCond.Wait()
+		}
+		if len(sm.historyQueue) == 0 && sm.historyClosed {
+			sm.historyMu.Unlock()
+			return
+		}
+		data := sm.historyQueue[0]
+		sm.historyQueue[0] = nil
+		sm.historyQueue = sm.historyQueue[1:]
+		sm.historyCond.Signal()
+		fn := sm.historyProcessFunc
+		sm.historyMu.Unlock()
+
+		if fn != nil {
+			fn(data)
+		} else {
+			sm.processHistorySync(data)
+		}
+	}
+}
+
+// drainHistorySync stops accepting new history sync events and waits until all
+// already-queued events have been processed. Must be called before sm.db.Close.
+func (sm *SessionManager) drainHistorySync() {
+	sm.historyMu.Lock()
+	sm.initHistoryQueueLocked()
+	sm.historyClosed = true
+	sm.historyCond.Broadcast()
+	sm.historyMu.Unlock()
+	sm.historyWG.Wait()
 }
 
 // loadRecentChats fetches recent chats from WhatsApp and adds them to the database
@@ -272,7 +318,7 @@ func (sm *SessionManager) storeHistorySync(data *waHistorySync.HistorySync, pars
 				}
 			}
 			batch = batch[:0]
-			runtime.Gosched() // let live message writes proceed between batches
+			runtime.Gosched() // cooperatively yield between batches
 		}
 
 		for _, histMsg := range histMsgs {
