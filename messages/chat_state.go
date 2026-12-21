@@ -92,26 +92,16 @@ func (sm *SessionManager) markChatAsRead(jidStr string) {
 		return
 	}
 
-	// Load messages to collect IDs for read receipt
-	msgs, err := sm.db.GetMessages(jidStr)
-	if err != nil || len(msgs) == 0 {
+	// Load up to 50 newest incoming message IDs from the latest sender
+	// without scanning the full chat or loading bodies/media blobs.
+	senderStr, rawIDs, err := sm.db.GetRecentIncomingIDsForLatestSender(jidStr, 50)
+	if err != nil || len(rawIDs) == 0 {
 		return
 	}
-
-	// Collect unread message IDs (up to last 50 messages from others)
-	var ids []types.MessageID
-	var lastSender types.JID
-	for i := len(msgs) - 1; i >= 0 && len(ids) < 50; i-- {
-		if !msgs[i].FromMe {
-			sender, _ := types.ParseJID(msgs[i].ContactId)
-			if len(ids) == 0 {
-				lastSender = sender
-			}
-			// MarkRead requires all IDs to be from the same sender
-			if sender == lastSender {
-				ids = append(ids, msgs[i].Id)
-			}
-		}
+	lastSender, _ := types.ParseJID(senderStr)
+	ids := make([]types.MessageID, len(rawIDs))
+	for i, id := range rawIDs {
+		ids[i] = id
 	}
 
 	if len(ids) == 0 {

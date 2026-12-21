@@ -25,12 +25,13 @@ func getMessagesString(msgs []messages.Message) string {
 	var prev *messages.Message
 	group := isGroupChat()
 	last := lastShown(msgs)
+	now := time.Now()
 	for i := range msgs {
 		msg := &msgs[i]
 		if strings.TrimSpace(msg.Text) == "" {
 			continue // skip empty/protocol messages
 		}
-		out.WriteString(messageBlock(prev, msg, messageWrapWidth, group, msg == last))
+		out.WriteString(messageBlockAt(prev, msg, now, messageWrapWidth, group, msg == last))
 		out.WriteString("\n")
 		prev = msg
 	}
@@ -65,6 +66,21 @@ func rewrapOnResize() {
 // many terminal fonts draw as a separate square next to the emoji and which
 // make the terminal and tview disagree about the width of the text.
 func dropSkinTones(s string) string {
+	// U+1F3FB..U+1F3FF encode in UTF-8 as F0 9F 8F BB..BF; skip scanning
+	// strings that cannot contain them.
+	if strings.IndexByte(s, 0xF0) < 0 {
+		return s
+	}
+	found := false
+	for _, r := range s {
+		if r >= 0x1F3FB && r <= 0x1F3FF {
+			found = true
+			break
+		}
+	}
+	if !found {
+		return s
+	}
 	return strings.Map(func(r rune) rune {
 		if r >= 0x1F3FB && r <= 0x1F3FF {
 			return -1
@@ -76,6 +92,34 @@ func dropSkinTones(s string) string {
 // displayName puts a contact name on one line: line breaks, tabs and other
 // control characters become single spaces; skin tones are dropped.
 func displayName(name string) string {
+	if name == "" {
+		return ""
+	}
+	// Fast path: printable ASCII, already trimmed, no double spaces.
+	// Any non-ASCII byte falls through to full Unicode normalization so
+	// characters like U+2003 (em space), U+3000 (ideographic space), and
+	// skin tone modifiers are normalized identically.
+	clean := true
+	prevSpace := true // treat leading space as dirty
+	for i := 0; i < len(name); i++ {
+		b := name[i]
+		if b < 0x20 || b > 0x7E {
+			clean = false
+			break
+		}
+		if b == ' ' {
+			if prevSpace {
+				clean = false
+				break
+			}
+			prevSpace = true
+		} else {
+			prevSpace = false
+		}
+	}
+	if clean && !prevSpace {
+		return name
+	}
 	name = strings.Map(func(r rune) rune {
 		if unicode.IsControl(r) {
 			return ' '
@@ -159,10 +203,14 @@ func getTextMessageString(msg *messages.Message, width int, mark string) string 
 // formatRelativeTime formats a Unix timestamp into a WhatsApp Web–style
 // relative label: "just now", "5m", "2h", "Yesterday", weekday, or "Jan 02".
 func formatRelativeTime(timestamp int64) string {
+	return formatRelativeTimeAt(timestamp, time.Now())
+}
+
+// formatRelativeTimeAt formats timestamp relative to now.
+func formatRelativeTimeAt(timestamp int64, now time.Time) string {
 	if timestamp <= 0 {
 		return ""
 	}
-	now := time.Now()
 	t := time.Unix(timestamp, 0)
 	diff := now.Sub(t)
 
@@ -202,11 +250,16 @@ func formatRelativeTime(timestamp int64) string {
 // if any, then the time of the last message. A muted chat gets the
 // speaker-off symbol in front.
 func chatTimeText(conv *messages.Conversation, muted bool) string {
+	return chatTimeTextAt(conv, muted, time.Now())
+}
+
+// chatTimeTextAt is chatTimeText computed relative to now.
+func chatTimeTextAt(conv *messages.Conversation, muted bool, now time.Time) string {
 	prefix := ""
 	if muted {
 		prefix = "\U0001F507 "
 	}
-	ts := formatRelativeTime(conv.LastMsgTime)
+	ts := formatRelativeTimeAt(conv.LastMsgTime, now)
 	if conv.Unread == 0 {
 		return prefix + ts
 	}
@@ -252,12 +305,20 @@ func RenderChatTable() {
 	}
 
 	displayList := ctx.AllChats
+	now := time.Now()
 
 	// The time column (with the unread count) must stay visible, so names
-	// are cut to the width left over by the widest time cell.
+	// are cut to the width left over by the widest time cell. Compute each
+	// visible row's time text once instead of twice per render.
 	tsWidth := 0
-	for _, conv := range displayList {
-		if w := tview.TaggedStringWidth(chatTimeText(conv, chatIsMuted(conv))); w > tsWidth {
+	timeTexts := make([]string, len(displayList))
+	for i, conv := range displayList {
+		if conv.IsArchived {
+			continue
+		}
+		tt := chatTimeTextAt(conv, chatIsMuted(conv), now)
+		timeTexts[i] = tt
+		if w := tview.TaggedStringWidth(tt); w > tsWidth {
 			tsWidth = w
 		}
 	}
@@ -292,7 +353,7 @@ func RenderChatTable() {
 	newRowC := 0
 	newRowG := 0
 
-	for _, conv := range displayList {
+	for i, conv := range displayList {
 		// Skip archived chats
 		if conv.IsArchived {
 			continue
@@ -316,7 +377,7 @@ func RenderChatTable() {
 			SetSelectable(true)
 
 		// Time cell (right-aligned, dim) with the unread count in front
-		tsCell := tview.NewTableCell(chatTimeText(conv, chatIsMuted(conv))).
+		tsCell := tview.NewTableCell(timeTexts[i]).
 			SetAlign(tview.AlignRight).
 			SetSelectable(true).
 			SetExpansion(0)

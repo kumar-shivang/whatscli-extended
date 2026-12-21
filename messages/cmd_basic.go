@@ -91,11 +91,11 @@ func cmdInfo(sm *SessionManager, client *whatsmeow.Client, cmdName string, param
 		}
 
 		// Message count from local DB
-		msgs, msgErr := sm.db.GetMessages(receiver)
+		count, msgErr := sm.db.CountMessages(receiver)
 		if msgErr != nil {
 			lines = append(lines, fmt.Sprintf("  Messages stored: (error: %v)", msgErr))
 		} else {
-			lines = append(lines, fmt.Sprintf("  Messages stored: %d", len(msgs)))
+			lines = append(lines, fmt.Sprintf("  Messages stored: %d", count))
 		}
 
 		sm.uiHandler.PrintText(strings.Join(lines, "\n"))

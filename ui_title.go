@@ -69,8 +69,8 @@ func updateWindowTitle(screen titleSetter) {
 	applyTitle(screen, unreadTitle(totalUnread(ctx.AllChats, chatIsMuted)))
 }
 
-// startTitleRefresh redraws every titleRefreshInterval so the title follows
-// mute expiry; the after-draw hook then re-derives it. It stops with the app.
+// startTitleRefresh re-derives the title every titleRefreshInterval so it
+// follows mute expiry without forcing a full screen redraw. It stops with the app.
 func startTitleRefresh() {
 	if !config.Config.General.UnreadInTitle {
 		return
@@ -79,7 +79,11 @@ func startTitleRefresh() {
 		t := time.NewTicker(titleRefreshInterval)
 		defer t.Stop()
 		for range t.C {
-			ctx.App.QueueUpdateDraw(func() {})
+			ctx.App.QueueUpdate(func() {
+				if ctx.Screen != nil {
+					updateWindowTitle(ctx.Screen)
+				}
+			})
 		}
 	}()
 }

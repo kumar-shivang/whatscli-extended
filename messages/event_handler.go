@@ -184,6 +184,9 @@ func extractMessageContent(msg *waE2E.Message) (text, preview string) {
 // truncatePreview shortens text for the chat list preview column.
 func truncatePreview(s string) string {
 	const maxLen = 80
+	if len(s) <= maxLen {
+		return s
+	}
 	r := []rune(s)
 	if len(r) <= maxLen {
 		return s
@@ -204,6 +207,7 @@ func (eh *eventHandler) processIncomingMessage(evt *events.Message, text, previe
 	chatJID := chat.String()
 	timestamp := uint64(evt.Info.Timestamp.Unix())
 
+	contactName, contactShort := eh.getContactNames(evt.Info.Sender)
 	msg := Message{
 		Id:           evt.Info.ID,
 		ChatId:       chatJID,
@@ -211,8 +215,8 @@ func (eh *eventHandler) processIncomingMessage(evt *events.Message, text, previe
 		Timestamp:    timestamp,
 		Text:         text,
 		ContactId:    evt.Info.Sender.String(),
-		ContactName:  eh.getContactName(evt.Info.Sender),
-		ContactShort: eh.getContactShort(evt.Info.Sender),
+		ContactName:  contactName,
+		ContactShort: contactShort,
 	}
 	attachQuote(&msg, evt.Message)
 	if msg.FromMe {
@@ -331,28 +335,23 @@ func (eh *eventHandler) handleMessage(evt *events.Message) {
 	eh.processIncomingMessage(evt, text, preview)
 }
 
-// Helper to get contact name
-func (eh *eventHandler) getContactName(jid types.JID) string {
+// getContactNames fetches both the full and short display names for a JID in
+// a single contact store lookup, falling back to the phone number.
+func (eh *eventHandler) getContactNames(jid types.JID) (fullName, shortName string) {
+	fullName = jid.User
+	shortName = jid.User
 	if client := eh.sm.getClient(); client != nil && client.Store != nil {
-		contact, err := client.Store.Contacts.GetContact(context.Background(), jid)
-		if err == nil && contact.Found && contact.FullName != "" {
-			return contact.FullName
+		ctx, cancel := context.WithTimeout(context.Background(), contactLookupTimeout)
+		defer cancel()
+		contact, err := client.Store.Contacts.GetContact(ctx, jid)
+		if err == nil && contact.Found {
+			if contact.FullName != "" {
+				fullName = contact.FullName
+			}
+			if contact.PushName != "" {
+				shortName = contact.PushName
+			}
 		}
 	}
-
-	// Fallback to JID User (Phone Number)
-	return jid.User
-}
-
-// Helper to get short contact name
-func (eh *eventHandler) getContactShort(jid types.JID) string {
-	if client := eh.sm.getClient(); client != nil && client.Store != nil {
-		contact, err := client.Store.Contacts.GetContact(context.Background(), jid)
-		if err == nil && contact.Found && contact.PushName != "" {
-			return contact.PushName
-		}
-	}
-
-	// Fallback to JID User (Phone Number)
-	return jid.User
+	return fullName, shortName
 }

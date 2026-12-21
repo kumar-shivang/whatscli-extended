@@ -5,6 +5,8 @@ package messages
 import (
 	"database/sql"
 	"fmt"
+	"path/filepath"
+	"sync"
 	"testing"
 
 	_ "github.com/mattn/go-sqlite3"
@@ -448,4 +450,214 @@ func msgIDs(msgs []Message) []string {
 		ids[i] = m.Id
 	}
 	return ids
+}
+
+func TestAddMessages_BatchAndMediaFill(t *testing.T) {
+	md := newTestDB(t)
+	chat := "batch@s.whatsapp.net"
+
+	// Insert initial batch: m1 (no media), m2 (with media).
+	results, errs, err := md.AddMessages([]Message{
+		{Id: "m1", ChatId: chat, ContactId: "c1", Timestamp: 100, Text: "one"},
+		{Id: "m2", ChatId: chat, ContactId: "c1", Timestamp: 101, Text: "two", MediaKind: "image", MediaProto: []byte{1, 2}},
+	})
+	if err != nil {
+		t.Fatalf("AddMessages error: %v", err)
+	}
+	for i, e := range errs {
+		if e != nil {
+			t.Fatalf("batch item %d error: %v", i, e)
+		}
+	}
+	if results[0] != StoreInserted || results[1] != StoreInserted {
+		t.Fatalf("expected both StoreInserted, got %v", results)
+	}
+
+	// Second batch: m1 gains media, m2 is unchanged, m3 is new.
+	results, errs, err = md.AddMessages([]Message{
+		{Id: "m1", ChatId: chat, ContactId: "c1", Timestamp: 100, Text: "one", MediaKind: "image", MediaProto: []byte{9}},
+		{Id: "m2", ChatId: chat, ContactId: "c1", Timestamp: 101, Text: "two"},
+		{Id: "m3", ChatId: chat, ContactId: "c1", Timestamp: 102, Text: "three"},
+	})
+	if err != nil {
+		t.Fatalf("second AddMessages error: %v", err)
+	}
+	for i, e := range errs {
+		if e != nil {
+			t.Fatalf("second batch item %d error: %v", i, e)
+		}
+	}
+	if results[0] != StoreMediaFilled || results[1] != StoreUnchanged || results[2] != StoreInserted {
+		t.Fatalf("unexpected results: got %v, want [StoreMediaFilled StoreUnchanged StoreInserted]", results)
+	}
+}
+
+func TestRaiseMessageStatus_ConcurrentWALWrite(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "concurrent_meta.db")
+	dsn := dbPath + "?_journal_mode=WAL&_synchronous=NORMAL&_busy_timeout=5000"
+
+	db1, err := sql.Open("sqlite3", dsn)
+	if err != nil {
+		t.Fatalf("open db1: %v", err)
+	}
+	defer db1.Close()
+
+	md1 := &MessageDatabase{}
+	if err := md1.InitWithDB(db1); err != nil {
+		t.Fatalf("InitWithDB: %v", err)
+	}
+
+	db2, err := sql.Open("sqlite3", dsn)
+	if err != nil {
+		t.Fatalf("open db2: %v", err)
+	}
+	defer db2.Close()
+
+	const n = 40
+	ids := make([]string, n)
+	for i := 0; i < n; i++ {
+		id := fmt.Sprintf("msg-%d", i)
+		ids[i] = id
+		addTestMsg(t, md1, Message{
+			Id:        id,
+			ChatId:    "c@s.whatsapp.net",
+			FromMe:    true,
+			Timestamp: uint64(1000 + i),
+			Text:      "hi",
+			Status:    StatusSent,
+		})
+	}
+
+	// Race a concurrent writer on a separate connection against RaiseMessageStatus.
+	// With a deferred transaction, SQLite returns SQLITE_BUSY_SNAPSHOT; BEGIN IMMEDIATE avoids it.
+	var wg sync.WaitGroup
+	errCh := make(chan error, 2)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 30; i++ {
+			if _, err := db2.Exec(`INSERT OR IGNORE INTO messages (id, chat_id, contact_id, contact_name, contact_short, timestamp, from_me, forwarded, text) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				fmt.Sprintf("other-%d", i), "other@s.whatsapp.net", "x", "x", "x", 2000+i, false, false, "concurrent"); err != nil {
+				errCh <- fmt.Errorf("writer failed: %w", err)
+				return
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 20; i++ {
+			if _, _, err := md1.RaiseMessageStatus(ids, StatusDelivered); err != nil {
+				errCh <- fmt.Errorf("RaiseMessageStatus failed: %w", err)
+				return
+			}
+		}
+	}()
+	wg.Wait()
+	close(errCh)
+	for e := range errCh {
+		t.Error(e)
+	}
+}
+
+func TestApplyContactImportUpdates_PreservesNewerFields(t *testing.T) {
+	md := newTestDB(t)
+
+	// Existing chat has newer preview/timestamp/unread than what importContacts saw.
+	if err := md.UpsertConversation(Conversation{
+		JID:         "alice@s.whatsapp.net",
+		Name:        "12345",
+		LastMsgTime: 5000,
+		Preview:     "newest message",
+		Unread:      7,
+		IsPinned:    true,
+		IsArchived:  false,
+	}); err != nil {
+		t.Fatalf("seed conversation: %v", err)
+	}
+
+	err := md.ApplyContactImportUpdates(
+		[]Conversation{{JID: "alice@s.whatsapp.net", Name: "Alice", LastMsgTime: 100, Preview: "stale", Unread: 0, IsPinned: false}},
+		[]Conversation{
+			{JID: "alice@s.whatsapp.net", Name: "Stale", LastMsgTime: 100, Preview: "stale", Unread: 0},
+			{JID: "group1@g.us", Name: "Team", LastMsgTime: 0, Preview: "New chat", Unread: 0},
+		},
+	)
+	if err != nil {
+		t.Fatalf("ApplyContactImportUpdates error: %v", err)
+	}
+
+	convs, err := md.GetConversations()
+	if err != nil {
+		t.Fatalf("GetConversations error: %v", err)
+	}
+	byJID := make(map[string]Conversation, len(convs))
+	for _, c := range convs {
+		byJID[c.JID] = c
+	}
+
+	alice := byJID["alice@s.whatsapp.net"]
+	if alice.Name != "Alice" {
+		t.Errorf("expected Alice's name updated to 'Alice', got %q", alice.Name)
+	}
+	if alice.LastMsgTime != 5000 || alice.Preview != "newest message" || alice.Unread != 7 || !alice.IsPinned {
+		t.Errorf("expected Alice's non-name fields preserved, got %+v", alice)
+	}
+
+	if _, ok := byJID["group1@g.us"]; !ok {
+		t.Errorf("expected new group1@g.us inserted")
+	}
+}
+
+func TestGetRecentIncomingIDsForLatestSender_GroupChat(t *testing.T) {
+	md := newTestDB(t)
+	chat := "busy-group@g.us"
+	senderA := "alice@s.whatsapp.net"
+	senderB := "bob@s.whatsapp.net"
+
+	// 49 older messages from Alice.
+	for i := 0; i < 49; i++ {
+		addTestMsg(t, md, Message{
+			Id:        fmt.Sprintf("a-%02d", i),
+			ChatId:    chat,
+			ContactId: senderA,
+			FromMe:    false,
+			Timestamp: uint64(1000 + i),
+			Text:      "from alice",
+		})
+	}
+	// 55 newer messages from Bob sitting between Alice's older messages and her newest.
+	for i := 0; i < 55; i++ {
+		addTestMsg(t, md, Message{
+			Id:        fmt.Sprintf("b-%02d", i),
+			ChatId:    chat,
+			ContactId: senderB,
+			FromMe:    false,
+			Timestamp: uint64(2000 + i),
+			Text:      "from bob",
+		})
+	}
+	// 1 newest message from Alice.
+	addTestMsg(t, md, Message{
+		Id:        "a-newest",
+		ChatId:    chat,
+		ContactId: senderA,
+		FromMe:    false,
+		Timestamp: 3000,
+		Text:      "latest from alice",
+	})
+
+	sender, ids, err := md.GetRecentIncomingIDsForLatestSender(chat, 50)
+	if err != nil {
+		t.Fatalf("GetRecentIncomingIDsForLatestSender error: %v", err)
+	}
+	if sender != senderA {
+		t.Fatalf("expected latest sender %q, got %q", senderA, sender)
+	}
+	if len(ids) != 50 {
+		t.Fatalf("expected 50 message IDs from latest sender, got %d (%v)", len(ids), ids)
+	}
+	if ids[0] != "a-newest" {
+		t.Errorf("expected newest ID first (a-newest), got %q", ids[0])
+	}
 }

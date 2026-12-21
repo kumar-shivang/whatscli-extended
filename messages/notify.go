@@ -133,8 +133,10 @@ func notifyBody(text, preview, goos string) string {
 		return "New message"
 	}
 	body = strings.NewReplacer("\r\n", " ", "\n", " ", "\r", " ").Replace(body)
-	if r := []rune(body); len(r) > maxBodyRunes {
-		body = string(r[:maxBodyRunes]) + "\u2026"
+	if len(body) > maxBodyRunes {
+		if r := []rune(body); len(r) > maxBodyRunes {
+			body = string(r[:maxBodyRunes]) + "\u2026"
+		}
 	}
 	if goos != "darwin" && goos != "windows" {
 		body = strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;").Replace(body)
