@@ -395,6 +395,61 @@ func (md *MessageDatabase) RaiseMessageStatus(ids []string, status int) (chats, 
 	return chats, missing, nil
 }
 
+// quotePreview holds only the fields needed to render a quoted reply banner,
+// omitting the media_proto BLOB.
+type quotePreview struct {
+	ID           string
+	Text         string
+	FromMe       bool
+	ContactID    string
+	ContactShort string
+}
+
+// GetQuotePreviews fetches quote metadata for ids in chunks of 500 without
+// loading media_proto blobs, eliminating N+1 GetMessage queries on chat open.
+func (md *MessageDatabase) GetQuotePreviews(ids []string) (map[string]quotePreview, error) {
+	if md.db == nil {
+		return nil, fmt.Errorf("database not initialized")
+	}
+	out := make(map[string]quotePreview, len(ids))
+	if len(ids) == 0 {
+		return out, nil
+	}
+	const chunkSize = 500
+	for start := 0; start < len(ids); start += chunkSize {
+		end := start + chunkSize
+		if end > len(ids) {
+			end = len(ids)
+		}
+		chunk := ids[start:end]
+		placeholders := make([]string, len(chunk))
+		args := make([]any, len(chunk))
+		for i, id := range chunk {
+			placeholders[i] = "?"
+			args[i] = id
+		}
+		query := `SELECT id, text, from_me, contact_id, contact_short FROM messages WHERE id IN (` + strings.Join(placeholders, ",") + `)`
+		rows, err := md.db.Query(query, args...)
+		if err != nil {
+			return out, fmt.Errorf("failed to query quote previews: %w", err)
+		}
+		for rows.Next() {
+			var q quotePreview
+			if err := rows.Scan(&q.ID, &q.Text, &q.FromMe, &q.ContactID, &q.ContactShort); err != nil {
+				_ = rows.Close()
+				return out, fmt.Errorf("failed to scan quote preview: %w", err)
+			}
+			out[q.ID] = q
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return out, fmt.Errorf("error iterating quote previews: %w", err)
+		}
+		_ = rows.Close()
+	}
+	return out, nil
+}
+
 // GetMessage returns a single message by ID. found is false when no row exists.
 func (md *MessageDatabase) GetMessage(id string) (msg Message, found bool, err error) {
 	if md.db == nil {

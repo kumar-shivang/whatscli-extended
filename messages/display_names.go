@@ -46,8 +46,17 @@ func (sm *SessionManager) contactNameSource() contactNames {
 
 // senderLabel is the name shown for a message sender given as a JID string.
 // stored is the name kept with the message, used when nothing better is
-// known. Never call it under sm.mu (it reads the LID and contact stores).
+// known. Results are cached in sm.senderCache with a shorter TTL for
+// unresolved fallbacks. Never call it under sm.mu (it reads the LID and
+// contact stores).
 func (sm *SessionManager) senderLabel(contactID, stored string) string {
+	cacheKey := contactID + "\x00" + stored
+	now := time.Now()
+	if contactID != "" {
+		if label, ok := sm.senderCache.get(cacheKey, now); ok {
+			return label
+		}
+	}
 	jid, err := types.ParseJID(contactID)
 	if err != nil || jid.User == "" {
 		return stored
@@ -66,35 +75,44 @@ func (sm *SessionManager) senderLabel(contactID, stored string) string {
 			}
 		}
 	}
+	var label string
+	resolved := false
 	switch {
 	case saved != "":
-		return saved
+		label = saved
+		resolved = true
 	case user.Server == types.DefaultUserServer:
-		return "+" + user.User
+		label = "+" + user.User
 	case push != "":
-		return "~" + push
+		label = "~" + push
+		resolved = true
 	case stored != "" && !isBareNumberName(stored):
-		return "~" + stored
+		label = "~" + stored
 	default:
-		return user.User
+		label = user.User
 	}
+	if contactID != "" {
+		sm.senderCache.set(cacheKey, label, now, resolved)
+	}
+	return label
 }
 
 // labelSenders replaces each received message's ContactShort with its
-// display name, resolving each sender once.
+// display name, resolving each sender and quoted message in batch.
 func (sm *SessionManager) labelSenders(msgs []Message) {
 	cache := make(map[string]string)
 	for i := range msgs {
 		m := &msgs[i]
-		sm.labelQuote(m) // who a reply quotes (quotes.go)
 		if m.FromMe || m.ContactId == "" {
 			continue
 		}
-		label, ok := cache[m.ContactId]
+		key := m.ContactId + "\x00" + m.ContactShort
+		label, ok := cache[key]
 		if !ok {
 			label = sm.senderLabel(m.ContactId, m.ContactShort)
-			cache[m.ContactId] = label
+			cache[key] = label
 		}
 		m.ContactShort = label
 	}
+	sm.labelQuotesBatch(msgs, cache)
 }
