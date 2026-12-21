@@ -8,12 +8,94 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"runtime"
+	"sync"
 
 	"go.mau.fi/whatsmeow/proto/waHistorySync"
 	"go.mau.fi/whatsmeow/proto/waWeb"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
 )
+
+const (
+	// historySyncBatchSize bounds how many messages are buffered in RAM and
+	// written per SQLite transaction during history sync.
+	historySyncBatchSize = 300
+	// historySyncQueueSize bounds pending HistorySync events processed by the
+	// single writer goroutine.
+	historySyncQueueSize = 16
+)
+
+// initHistoryQueueLocked initializes the condvar while sm.historyMu is held.
+func (sm *SessionManager) initHistoryQueueLocked() {
+	if sm.historyCond == nil {
+		sm.historyCond = sync.NewCond(&sm.historyMu)
+	}
+}
+
+// enqueueHistorySync hands data to a single background writer goroutine so
+// concurrent HistorySync events do not pile up decoded protobufs in RAM.
+// It applies backpressure when the queue is full and returns without queuing
+// after Shutdown has called drainHistorySync.
+func (sm *SessionManager) enqueueHistorySync(data *waHistorySync.HistorySync) {
+	if data == nil {
+		return
+	}
+	sm.historyMu.Lock()
+	sm.initHistoryQueueLocked()
+	for len(sm.historyQueue) >= historySyncQueueSize && !sm.historyClosed {
+		sm.historyCond.Wait()
+	}
+	if sm.historyClosed {
+		sm.historyMu.Unlock()
+		return
+	}
+	sm.historyQueue = append(sm.historyQueue, data)
+	if !sm.historyWorkerStarted {
+		sm.historyWorkerStarted = true
+		sm.historyWG.Add(1)
+		go sm.runHistorySyncWorker()
+	}
+	sm.historyCond.Signal()
+	sm.historyMu.Unlock()
+}
+
+func (sm *SessionManager) runHistorySyncWorker() {
+	defer sm.historyWG.Done()
+	for {
+		sm.historyMu.Lock()
+		for len(sm.historyQueue) == 0 && !sm.historyClosed {
+			sm.historyCond.Wait()
+		}
+		if len(sm.historyQueue) == 0 && sm.historyClosed {
+			sm.historyMu.Unlock()
+			return
+		}
+		data := sm.historyQueue[0]
+		sm.historyQueue[0] = nil
+		sm.historyQueue = sm.historyQueue[1:]
+		sm.historyCond.Signal()
+		fn := sm.historyProcessFunc
+		sm.historyMu.Unlock()
+
+		if fn != nil {
+			fn(data)
+		} else {
+			sm.processHistorySync(data)
+		}
+	}
+}
+
+// drainHistorySync stops accepting new history sync events and waits until all
+// already-queued events have been processed. Must be called before sm.db.Close.
+func (sm *SessionManager) drainHistorySync() {
+	sm.historyMu.Lock()
+	sm.initHistoryQueueLocked()
+	sm.historyClosed = true
+	sm.historyCond.Broadcast()
+	sm.historyMu.Unlock()
+	sm.historyWG.Wait()
+}
 
 // loadRecentChats fetches recent chats from WhatsApp and adds them to the database
 func (sm *SessionManager) loadRecentChats() {
@@ -207,11 +289,37 @@ func (sm *SessionManager) storeHistorySync(data *waHistorySync.HistorySync, pars
 			name = conv.GetDisplayName()
 		}
 
-		// --- Process individual messages ---
+		// --- Process individual messages in bounded batches ---
 		var latestPreview string
 		var latestMsgTs int64
 		histMsgs := conv.GetMessages()
-		batch := make([]Message, 0, len(histMsgs))
+		capSize := len(histMsgs)
+		if capSize > historySyncBatchSize {
+			capSize = historySyncBatchSize
+		}
+		batch := make([]Message, 0, capSize)
+		flushBatch := func() {
+			if len(batch) == 0 {
+				return
+			}
+			results, errs, err := sm.db.AddMessages(batch)
+			if err != nil {
+				addMsgErrors += len(batch)
+			} else {
+				for i, res := range results {
+					if errs[i] != nil {
+						addMsgErrors++
+					} else if res.Changed() && jidStr == currentChat {
+						currentChatChanged = true
+						if res == StoreInserted && batch[i].Timestamp < oldestInCurrent {
+							oldestInCurrent = batch[i].Timestamp
+						}
+					}
+				}
+			}
+			batch = batch[:0]
+			runtime.Gosched() // cooperatively yield between batches
+		}
 
 		for _, histMsg := range histMsgs {
 			webMsg := histMsg.GetMessage()
@@ -255,6 +363,9 @@ func (sm *SessionManager) storeHistorySync(data *waHistorySync.HistorySync, pars
 				mediaErrors++
 			}
 			batch = append(batch, msg)
+			if len(batch) >= historySyncBatchSize {
+				flushBatch()
+			}
 
 			// Track the most recent message for the conversation preview
 			if int64(msgTimestamp) > latestMsgTs {
@@ -265,25 +376,7 @@ func (sm *SessionManager) storeHistorySync(data *waHistorySync.HistorySync, pars
 			totalMessages++
 		}
 
-		// Persist all messages for this conversation in a single transaction.
-		// Known IDs keep their text; only missing media metadata is filled.
-		if len(batch) > 0 {
-			results, errs, err := sm.db.AddMessages(batch)
-			if err != nil {
-				addMsgErrors += len(batch)
-			} else {
-				for i, res := range results {
-					if errs[i] != nil {
-						addMsgErrors++
-					} else if res.Changed() && jidStr == currentChat {
-						currentChatChanged = true
-						if res == StoreInserted && batch[i].Timestamp < oldestInCurrent {
-							oldestInCurrent = batch[i].Timestamp
-						}
-					}
-				}
-			}
-		}
+		flushBatch()
 
 		// Use best available timestamp
 		if latestMsgTs > lastMsgTimestamp {

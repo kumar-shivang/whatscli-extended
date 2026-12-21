@@ -16,6 +16,7 @@ import (
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/appstate"
 	waProto "go.mau.fi/whatsmeow/binary/proto"
+	"go.mau.fi/whatsmeow/proto/waHistorySync"
 	"go.mau.fi/whatsmeow/store/sqlstore"
 )
 
@@ -53,9 +54,16 @@ type SessionManager struct {
 	// Root context for work that outlives a command: downloads, backlog
 	// requests and polling, revoke requests. Cancelled by Shutdown. Created
 	// lazily (rootContext) so test SessionManagers built without Init work.
-	ctxOnce    sync.Once
-	rootCtx    context.Context
-	rootCancel context.CancelFunc
+	ctxOnce              sync.Once
+	rootCtx              context.Context
+	rootCancel           context.CancelFunc
+	historyMu            sync.Mutex
+	historyCond          *sync.Cond
+	historyQueue         []*waHistorySync.HistorySync
+	historyClosed        bool
+	historyWorkerStarted bool
+	historyWG            sync.WaitGroup
+	historyProcessFunc   func(*waHistorySync.HistorySync) // test seam; nil uses processHistorySync
 
 	// Test seams; nil in production. Set before use, never mutated afterwards.
 	lidMapperOverride    lidMapper                                                 // replaces client.Store.LIDs
@@ -222,6 +230,11 @@ func (sm *SessionManager) Shutdown() {
 	if client := sm.getClient(); client != nil && client.IsConnected() {
 		client.Disconnect()
 	}
+
+	// Stop accepting new history sync events and drain already-queued ones
+	// before closing SQLite, because whatsmeow may already have removed the
+	// remote history media once it dispatched the event.
+	sm.drainHistorySync()
 
 	// Close the metadata database to release file handles and flush WAL
 	if sm.db != nil {
