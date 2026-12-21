@@ -22,12 +22,26 @@ func main() {
 	// T-2: Parse --debug flag before anything else.
 	debugMode := flag.Bool("debug", false, "Enable verbose WhatsApp protocol logging")
 	vscode := flag.Bool("vscode", false, "VS Code friendly keys: Alt+letter instead of Ctrl keys VS Code's terminal intercepts")
+	cpuProfile := flag.String("cpuprofile", "", "Write CPU pprof profile to file")
+	memProfile := flag.String("memprofile", "", "Write heap pprof profile to file on exit")
 	flag.Parse()
+
+	stopCPU, err := startCPUProfile(*cpuProfile)
+	if err != nil {
+		fmt.Printf("Failed to start CPU profile: %v\n", err)
+		return
+	}
+	defer stopCPU()
+	defer func() {
+		if err := writeMemProfile(*memProfile); err != nil {
+			fmt.Printf("Failed to write memory profile: %v\n", err)
+		}
+	}()
 
 	update.Current = appVersion()
 	update.CleanupOld()
 
-	err := config.InitConfig()
+	err = config.InitConfig()
 	if err != nil {
 		fmt.Printf("Failed to initialize config: %v\n", err)
 		return
