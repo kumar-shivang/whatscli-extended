@@ -80,19 +80,24 @@ func init() {
 
 type UiHandler struct{}
 
-// maxViewportMessages bounds how many messages (and formatted text) stay
-// live in ctx.CurRegions and ctx.TextView so long-running sessions stay
-// constant-memory regardless of chat length. Older messages remain in SQLite.
-const maxViewportMessages = 600
+// maxViewportMessages and viewportTrimBatch bound live incoming message
+// accumulation with hysteresis: once NewMessage pushes ctx.CurRegions past
+// maxViewportMessages, it trims back to maxViewportMessages-viewportTrimBatch
+// so a full re-render happens once per viewportTrimBatch messages instead of on
+// every single message. Explicit /more loads are never truncated by renderScreen.
+const (
+	maxViewportMessages = 600
+	viewportTrimBatch   = 100
+)
 
-// trimViewport keeps at most the newest limit messages in a freshly copied
-// slice so evicted messages can be garbage-collected.
-func trimViewport(msgs []messages.Message, limit int) ([]messages.Message, bool) {
-	if limit <= 0 || len(msgs) <= limit {
+// trimViewport keeps at most the newest target messages in a freshly copied
+// slice when len(msgs) exceeds highWater, so evicted messages can be GC'd.
+func trimViewport(msgs []messages.Message, highWater, target int) ([]messages.Message, bool) {
+	if highWater <= 0 || target <= 0 || target > highWater || len(msgs) <= highWater {
 		return msgs, false
 	}
-	trimmed := make([]messages.Message, limit)
-	copy(trimmed, msgs[len(msgs)-limit:])
+	trimmed := make([]messages.Message, target)
+	copy(trimmed, msgs[len(msgs)-target:])
 	return trimmed, true
 }
 
@@ -102,7 +107,11 @@ func (u UiHandler) NewMessage(msg messages.Message) {
 		prev := lastShown(ctx.CurRegions)
 		ctx.CurRegions = append(ctx.CurRegions, msg)
 		var trimmed bool
-		ctx.CurRegions, trimmed = trimViewport(ctx.CurRegions, maxViewportMessages)
+		// Only trim live tail when the user hasn't explicitly expanded history
+		// with /more (len > maxViewportMessages only from a burst of live msgs).
+		if !expandedHistory {
+			ctx.CurRegions, trimmed = trimViewport(ctx.CurRegions, maxViewportMessages, maxViewportMessages-viewportTrimBatch)
+		}
 		if strings.TrimSpace(msg.Text) == "" {
 			return // not shown, as in a full redraw
 		}
@@ -149,19 +158,28 @@ func (u UiHandler) NewScreenWithStatus(msgs []messages.Message, status string, e
 // renderedChat is the chat the message pane last showed (UI goroutine only).
 var renderedChat string
 
+// expandedHistory records whether the user paged older messages into the open
+// chat (e.g. via /more) so live NewMessage arrivals do not evict them.
+var expandedHistory bool
+
 // renderScreen replaces the message pane with msgs. UI goroutine only. A
 // newly opened chat starts at its latest message; a redraw of the same chat
-// keeps the user's scroll position.
+// keeps the user's scroll position and never discards older /more pages.
 func renderScreen(msgs []messages.Message) {
 	if w := paneWidth(); w > 0 {
 		messageWrapWidth = w
 	}
-	msgs, _ = trimViewport(msgs, maxViewportMessages)
+	switching := ctx.CurrentReceiver.Id != renderedChat
+	if switching {
+		expandedHistory = false
+	} else if len(msgs) > len(ctx.CurRegions) && len(msgs) > maxViewportMessages {
+		expandedHistory = true
+	}
 	ctx.TextView.Clear()
 	screen := getMessagesString(msgs)
 	ctx.TextView.SetText(screen)
 	ctx.CurRegions = msgs
-	if ctx.CurrentReceiver.Id != renderedChat {
+	if switching {
 		renderedChat = ctx.CurrentReceiver.Id
 		ctx.TextView.ScrollToEnd()
 	}
