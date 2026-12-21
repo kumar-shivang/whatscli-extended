@@ -65,6 +65,7 @@ func (sm *SessionManager) loadRecentChats() {
 // without messages only refresh the name of a chat that already exists, so no
 // empty rows appear (isEmptyChat, DeleteEmptyConversations).
 func (sm *SessionManager) importContacts(contacts map[types.JID]types.ContactInfo, groupNames map[string]string) {
+	var toUpsert []Conversation
 	for jid, contact := range contacts {
 		if !contact.Found {
 			continue
@@ -112,12 +113,12 @@ func (sm *SessionManager) importContacts(contacts map[types.JID]types.ContactInf
 			existingConv = sm.convByJID[jid.String()]
 		}
 
-		var toUpsert *Conversation
+		var pending *Conversation
 		if existingConv != nil {
 			if name != "" && existingConv.Name != name {
 				existingConv.Name = name
 				c := *existingConv
-				toUpsert = &c
+				pending = &c
 			}
 		} else if isGroup {
 			newConv := &Conversation{
@@ -131,15 +132,16 @@ func (sm *SessionManager) importContacts(contacts map[types.JID]types.ContactInf
 			heap.Push(&sm.priorityQueue, newConv)
 			sm.convByJID[newConv.JID] = newConv
 			c := *newConv
-			toUpsert = &c
+			pending = &c
 		}
 		sm.mu.Unlock()
 
-		if toUpsert != nil {
-			if err := sm.db.UpsertConversation(*toUpsert); err != nil {
-				sm.uiHandler.PrintError(fmt.Errorf("upsert conversation: %v", err))
-			}
+		if pending != nil {
+			toUpsert = append(toUpsert, *pending)
 		}
+	}
+	if err := sm.db.UpsertConversations(toUpsert); err != nil {
+		sm.uiHandler.PrintError(fmt.Errorf("upsert conversations: %v", err))
 	}
 }
 
@@ -214,8 +216,10 @@ func (sm *SessionManager) storeHistorySync(data *waHistorySync.HistorySync, pars
 		// --- Process individual messages ---
 		var latestPreview string
 		var latestMsgTs int64
+		histMsgs := conv.GetMessages()
+		batch := make([]Message, 0, len(histMsgs))
 
-		for _, histMsg := range conv.GetMessages() {
+		for _, histMsg := range histMsgs {
 			webMsg := histMsg.GetMessage()
 			if webMsg == nil {
 				continue
@@ -256,17 +260,7 @@ func (sm *SessionManager) storeHistorySync(data *waHistorySync.HistorySync, pars
 			if err := attachMediaInfo(&msg, evt.Message); err != nil {
 				mediaErrors++
 			}
-
-			// Known IDs keep their text; only missing media metadata is
-			// filled. Redraw the open chat only when a row changed.
-			if res, err := sm.db.AddMessage(msg); err != nil {
-				addMsgErrors++
-			} else if res.Changed() && jidStr == currentChat {
-				currentChatChanged = true
-				if res == StoreInserted && msg.Timestamp < oldestInCurrent {
-					oldestInCurrent = msg.Timestamp
-				}
-			}
+			batch = append(batch, msg)
 
 			// Track the most recent message for the conversation preview
 			if int64(msgTimestamp) > latestMsgTs {
@@ -275,6 +269,26 @@ func (sm *SessionManager) storeHistorySync(data *waHistorySync.HistorySync, pars
 			}
 
 			totalMessages++
+		}
+
+		// Persist all messages for this conversation in a single transaction.
+		// Known IDs keep their text; only missing media metadata is filled.
+		if len(batch) > 0 {
+			results, errs, err := sm.db.AddMessages(batch)
+			if err != nil {
+				addMsgErrors += len(batch)
+			} else {
+				for i, res := range results {
+					if errs[i] != nil {
+						addMsgErrors++
+					} else if res.Changed() && jidStr == currentChat {
+						currentChatChanged = true
+						if res == StoreInserted && batch[i].Timestamp < oldestInCurrent {
+							oldestInCurrent = batch[i].Timestamp
+						}
+					}
+				}
+			}
 		}
 
 		// Use best available timestamp
@@ -353,11 +367,9 @@ func (sm *SessionManager) storeHistorySync(data *waHistorySync.HistorySync, pars
 		sm.mu.Unlock()
 	}
 
-	// Persist all conversation updates (outside lock)
-	for _, c := range toUpsert {
-		if err := sm.db.UpsertConversation(c); err != nil {
-			sm.uiHandler.PrintError(fmt.Errorf("upsert conversation: %v", err))
-		}
+	// Persist all conversation updates in a single transaction (outside lock)
+	if err := sm.db.UpsertConversations(toUpsert); err != nil {
+		sm.uiHandler.PrintError(fmt.Errorf("upsert conversations: %v", err))
 	}
 
 	// Refresh chat list UI

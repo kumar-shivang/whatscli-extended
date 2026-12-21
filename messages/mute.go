@@ -169,11 +169,10 @@ func (sm *SessionManager) IsMuted(chatID string) bool {
 // cache (a miss counts as not muted) and never touches the store. WarmMuteCache
 // fills the cache off the UI goroutine. Chat list IDs are already canonical.
 func (sm *SessionManager) IsMutedCached(chatID string) bool {
-	jid, err := types.ParseJID(chatID)
-	if err != nil {
+	if chatID == "" {
 		return false
 	}
-	until, ok := sm.muteCache.get(jid.String())
+	until, ok := sm.muteCache.get(chatID)
 	return ok && isMutedAt(until, time.Now())
 }
 
@@ -184,13 +183,14 @@ func (sm *SessionManager) IsMutedCached(chatID string) bool {
 func (sm *SessionManager) WarmMuteCache(chatIDs []string, done func()) {
 	var missing []types.JID
 	for _, id := range chatIDs {
+		if _, ok := sm.muteCache.get(id); ok {
+			continue
+		}
 		jid, err := types.ParseJID(id)
 		if err != nil {
 			continue
 		}
-		if _, ok := sm.muteCache.get(jid.String()); !ok {
-			missing = append(missing, jid)
-		}
+		missing = append(missing, jid)
 	}
 	if len(missing) == 0 || !sm.muteWarming.CompareAndSwap(false, true) {
 		return

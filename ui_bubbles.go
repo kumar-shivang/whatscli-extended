@@ -66,6 +66,10 @@ func statusMark(status int) string {
 // last is set for the last message of the chat: only that one shows its
 // status, and only if it is ours.
 func messageBlock(prev, msg *messages.Message, width int, group, last bool) string {
+	return messageBlockAt(prev, msg, time.Now(), width, group, last)
+}
+
+func messageBlockAt(prev, msg *messages.Message, now time.Time, width int, group, last bool) string {
 	mark := ""
 	if msg.FromMe && (last || msg.Status == messages.StatusFailed) {
 		mark = statusMark(msg.Status) // a failed send is marked wherever it is
@@ -84,7 +88,7 @@ func messageBlock(prev, msg *messages.Message, width int, group, last bool) stri
 		if prev != nil {
 			b.WriteString("\n")
 		}
-		b.WriteString(daySeparator(at, time.Now(), width))
+		b.WriteString(daySeparator(at, now, width))
 		b.WriteString("\n\n")
 	}
 	showName := group && !msg.FromMe && (newDay || !sameRun(prev, msg))
@@ -256,7 +260,8 @@ func bubble(msg *messages.Message, width int, showName bool, mark string) string
 	}
 	open := "[\"" + msg.Id + "\"][" + config.Config.Colors.Text + ":" + bg + ":-]" + pad
 	closing := pad + "[-:-:-][\"\"]"
-	out := []string{edge("▄")}
+	out := make([]string, 0, len(l.lines)+2)
+	out = append(out, edge("▄"))
 	for i, line := range l.lines {
 		out = append(out, margin+open+line+strings.Repeat(" ", l.content-l.widths[i])+closing)
 	}

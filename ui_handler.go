@@ -243,11 +243,15 @@ func applyMessageStyle(style string) {
 }
 
 func (u UiHandler) ShowColorList() {
-	out := ""
-	for idx, _ := range tcell.ColorNames {
-		out = out + "[" + idx + "]" + idx + "[-]\n"
+	var b strings.Builder
+	for idx := range tcell.ColorNames {
+		b.WriteByte('[')
+		b.WriteString(idx)
+		b.WriteByte(']')
+		b.WriteString(idx)
+		b.WriteString("[-]\n")
 	}
-	PrintText(out)
+	PrintText(b.String())
 }
 
 func (u UiHandler) Clear() {

@@ -20,7 +20,7 @@ type MessageDatabase struct {
 // Init initializes the message database with a file-based SQLite connection.
 func (md *MessageDatabase) Init() error {
 	dbPath := config.GetSessionFilePath() + "_meta.db"
-	db, err := sql.Open("sqlite3", dbPath+"?_journal_mode=WAL&_busy_timeout=5000")
+	db, err := sql.Open("sqlite3", dbPath+"?_journal_mode=WAL&_synchronous=NORMAL&_busy_timeout=5000")
 	if err != nil {
 		return fmt.Errorf("failed to open metadata db: %w", err)
 	}
@@ -161,6 +161,18 @@ const (
 // Changed reports whether the database row was written.
 func (r StoreResult) Changed() bool { return r != StoreUnchanged }
 
+// displayMessageColumns omits the media_proto BLOB (loaded only on demand
+// via GetMessage) so list and search queries do not copy binary payloads.
+const displayMessageColumns = `id, chat_id, contact_id, contact_name, contact_short, timestamp, from_me, forwarded, text,
+	COALESCE(media_kind, ''), COALESCE(mime_type, ''), COALESCE(file_name, ''), NULL,
+	COALESCE(local_path, ''), COALESCE(status, 0),
+	COALESCE(quote_id, ''), COALESCE(quote_sender, ''), COALESCE(quote_text, '')`
+
+// sqlExecer is implemented by both *sql.DB and *sql.Tx.
+type sqlExecer interface {
+	Exec(query string, args ...any) (sql.Result, error)
+}
+
 // AddMessage persists a message to SQLite. The message ID is the primary key
 // and the first write wins for text, sender and timestamp. A later write of
 // the same ID only fills the media columns, and only when the stored row has
@@ -171,7 +183,100 @@ func (md *MessageDatabase) AddMessage(msg Message) (StoreResult, error) {
 	if md.db == nil {
 		return StoreUnchanged, fmt.Errorf("database not initialized")
 	}
-	res, err := md.db.Exec(`
+	return addMessageExec(md.db, msg)
+}
+
+// AddMessages persists a slice of messages inside a single SQLite transaction
+// and returns the StoreResult and error for each element at the same index.
+// When an individual statement fails, that message's error is recorded and the
+// rest of the batch still commits.
+func (md *MessageDatabase) AddMessages(msgs []Message) ([]StoreResult, []error, error) {
+	if md.db == nil {
+		return nil, nil, fmt.Errorf("database not initialized")
+	}
+	results := make([]StoreResult, len(msgs))
+	errs := make([]error, len(msgs))
+	if len(msgs) == 0 {
+		return results, errs, nil
+	}
+	if len(msgs) == 1 {
+		results[0], errs[0] = addMessageExec(md.db, msgs[0])
+		return results, errs, nil
+	}
+	tx, err := md.db.Begin()
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to begin message batch transaction: %w", err)
+	}
+	insertStmt, err := tx.Prepare(`
+	INSERT OR IGNORE INTO messages
+	(id, chat_id, contact_id, contact_name, contact_short, timestamp, from_me, forwarded, text,
+	 media_kind, mime_type, file_name, media_proto, status, quote_id, quote_sender, quote_text)
+	VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`)
+	if err != nil {
+		_ = tx.Rollback()
+		return nil, nil, fmt.Errorf("failed to prepare message insert: %w", err)
+	}
+	defer insertStmt.Close()
+
+	fillStmt, err := tx.Prepare(`
+	UPDATE messages SET media_kind = ?, mime_type = ?, file_name = ?, media_proto = ?
+	WHERE id = ? AND chat_id = ?
+	  AND COALESCE(media_kind, '') = ''
+	  AND (media_proto IS NULL OR length(media_proto) = 0)
+	  AND COALESCE(text, '') <> ?
+	`)
+	if err != nil {
+		_ = tx.Rollback()
+		return nil, nil, fmt.Errorf("failed to prepare media fill update: %w", err)
+	}
+	defer fillStmt.Close()
+
+	for i, msg := range msgs {
+		res, err := insertStmt.Exec(
+			msg.Id, msg.ChatId, msg.ContactId, msg.ContactName,
+			msg.ContactShort, msg.Timestamp, msg.FromMe, msg.Forwarded, msg.Text,
+			msg.MediaKind, msg.MimeType, msg.FileName, msg.MediaProto, msg.Status,
+			msg.QuoteId, msg.QuoteSender, msg.QuoteText,
+		)
+		if err != nil {
+			errs[i] = err
+			continue
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			errs[i] = fmt.Errorf("failed to read insert result: %w", err)
+			continue
+		}
+		if n > 0 {
+			results[i] = StoreInserted
+			continue
+		}
+		if msg.MediaKind == "" || len(msg.MediaProto) == 0 {
+			continue
+		}
+		res, err = fillStmt.Exec(msg.MediaKind, msg.MimeType, msg.FileName, msg.MediaProto, msg.Id, msg.ChatId, RevokedText)
+		if err != nil {
+			errs[i] = fmt.Errorf("failed to fill media metadata: %w", err)
+			continue
+		}
+		n, err = res.RowsAffected()
+		if err != nil {
+			errs[i] = fmt.Errorf("failed to read media fill result: %w", err)
+			continue
+		}
+		if n > 0 {
+			results[i] = StoreMediaFilled
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, nil, fmt.Errorf("failed to commit message batch: %w", err)
+	}
+	return results, errs, nil
+}
+
+func addMessageExec(exec sqlExecer, msg Message) (StoreResult, error) {
+	res, err := exec.Exec(`
 	INSERT OR IGNORE INTO messages
 	(id, chat_id, contact_id, contact_name, contact_short, timestamp, from_me, forwarded, text,
 	 media_kind, mime_type, file_name, media_proto, status, quote_id, quote_sender, quote_text)
@@ -198,7 +303,7 @@ func (md *MessageDatabase) AddMessage(msg Message) (StoreResult, error) {
 	// Backfill media metadata on a row stored without it (ROADMAP row 7).
 	// The WHERE clause is checked atomically by SQLite, so a revoke that
 	// lands between the two statements still wins.
-	res, err = md.db.Exec(`
+	res, err = exec.Exec(`
 	UPDATE messages SET media_kind = ?, mime_type = ?, file_name = ?, media_proto = ?
 	WHERE id = ? AND chat_id = ?
 	  AND COALESCE(media_kind, '') = ''
@@ -225,14 +330,38 @@ func (md *MessageDatabase) RaiseMessageStatus(ids []string, status int) (chats, 
 	if md.db == nil {
 		return nil, nil, fmt.Errorf("database not initialized")
 	}
+	if len(ids) == 0 {
+		return nil, nil, nil
+	}
+	tx, err := md.db.Begin()
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to begin status update transaction: %w", err)
+	}
+	defer func() {
+		if err != nil {
+			_ = tx.Rollback()
+		}
+	}()
+	selStmt, err := tx.Prepare(`SELECT chat_id, from_me, COALESCE(status, 0) FROM messages WHERE id = ?`)
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to prepare status select: %w", err)
+	}
+	defer selStmt.Close()
+	updStmt, err := tx.Prepare(`UPDATE messages SET status = ? WHERE id = ? AND from_me = 1 AND COALESCE(status, 0) < ?`)
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to prepare status update: %w", err)
+	}
+	defer updStmt.Close()
+
 	seen := make(map[string]bool)
 	for _, id := range ids {
 		var chat string
 		var fromMe bool
 		var old int
-		err := md.db.QueryRow(`SELECT chat_id, from_me, COALESCE(status, 0) FROM messages WHERE id = ?`, id).Scan(&chat, &fromMe, &old)
+		err = selStmt.QueryRow(id).Scan(&chat, &fromMe, &old)
 		if err == sql.ErrNoRows {
 			missing = append(missing, id)
+			err = nil
 			continue
 		}
 		if err != nil {
@@ -241,14 +370,18 @@ func (md *MessageDatabase) RaiseMessageStatus(ids []string, status int) (chats, 
 		if !fromMe || old >= status {
 			continue
 		}
-		res, err := md.db.Exec(`UPDATE messages SET status = ? WHERE id = ? AND from_me = 1 AND COALESCE(status, 0) < ?`, status, id, status)
-		if err != nil {
+		res, execErr := updStmt.Exec(status, id, status)
+		if execErr != nil {
+			err = execErr
 			return chats, missing, fmt.Errorf("failed to update message status: %w", err)
 		}
 		if n, _ := res.RowsAffected(); n > 0 && !seen[chat] {
 			seen[chat] = true
 			chats = append(chats, chat)
 		}
+	}
+	if err = tx.Commit(); err != nil {
+		return chats, missing, fmt.Errorf("failed to commit message status updates: %w", err)
 	}
 	return chats, missing, nil
 }
@@ -316,17 +449,58 @@ func (md *MessageDatabase) NthTimestampBefore(chatId string, before uint64, n in
 }
 
 // GetMessagesSince returns a chat's messages at or after since, oldest first.
+// It omits media_proto blobs, which are loaded on demand by GetMessage.
 func (md *MessageDatabase) GetMessagesSince(chatId string, since uint64) ([]Message, error) {
 	if md.db == nil {
 		return nil, fmt.Errorf("database not initialized")
 	}
-	rows, err := md.db.Query(`SELECT `+messageColumns+` FROM messages WHERE chat_id = ? AND timestamp >= ? ORDER BY timestamp ASC`, chatId, since)
+	rows, err := md.db.Query(`SELECT `+displayMessageColumns+` FROM messages WHERE chat_id = ? AND timestamp >= ? ORDER BY timestamp ASC`, chatId, since)
 	if err != nil {
 		return nil, fmt.Errorf("failed to query messages: %w", err)
 	}
 	defer rows.Close()
 
 	return collectMessages(rows)
+}
+
+// messageKey holds only the ID and sender of a message for read-receipt batching.
+type messageKey struct {
+	ID        string
+	ContactID string
+}
+
+// GetRecentIncomingKeys returns up to limit newest incoming (from_me = 0)
+// message IDs and senders for a chat, newest first, without loading message
+// bodies or media blobs.
+func (md *MessageDatabase) GetRecentIncomingKeys(chatId string, limit int) ([]messageKey, error) {
+	if md.db == nil {
+		return nil, fmt.Errorf("database not initialized")
+	}
+	if limit <= 0 {
+		return nil, nil
+	}
+	rows, err := md.db.Query(`
+		SELECT id, contact_id
+		FROM messages
+		WHERE chat_id = ? AND from_me = 0
+		ORDER BY timestamp DESC LIMIT ?`, chatId, limit)
+	if err != nil {
+		return nil, fmt.Errorf("failed to query recent incoming messages: %w", err)
+	}
+	defer rows.Close()
+
+	keys := make([]messageKey, 0)
+	for rows.Next() {
+		var k messageKey
+		if err := rows.Scan(&k.ID, &k.ContactID); err != nil {
+			return keys, fmt.Errorf("failed to scan message key: %w", err)
+		}
+		keys = append(keys, k)
+	}
+	if err := rows.Err(); err != nil {
+		return keys, fmt.Errorf("error iterating message keys: %w", err)
+	}
+	return keys, nil
 }
 
 // CountMessages returns the number of stored messages for a chat.
@@ -435,6 +609,46 @@ func (md *MessageDatabase) GetLatestMessage(chatId string) (msg Message, found b
 	return msgs[0], true, nil
 }
 
+// UpsertConversations updates or inserts multiple conversations in a single transaction.
+func (md *MessageDatabase) UpsertConversations(convs []Conversation) error {
+	if len(convs) == 0 {
+		return nil
+	}
+	if len(convs) == 1 {
+		return md.UpsertConversation(convs[0])
+	}
+	if md.db == nil {
+		return fmt.Errorf("database not initialized")
+	}
+	tx, err := md.db.Begin()
+	if err != nil {
+		return fmt.Errorf("failed to begin conversation batch transaction: %w", err)
+	}
+	stmt, err := tx.Prepare(`
+	INSERT INTO conversations (jid, name, last_msg_time, preview, unread, is_pinned, is_archived)
+	VALUES (?, ?, ?, ?, ?, ?, ?)
+	ON CONFLICT(jid) DO UPDATE SET
+		name=excluded.name,
+		last_msg_time=excluded.last_msg_time,
+		preview=excluded.preview,
+		unread=excluded.unread,
+		is_pinned=excluded.is_pinned,
+		is_archived=excluded.is_archived;
+	`)
+	if err != nil {
+		_ = tx.Rollback()
+		return fmt.Errorf("failed to prepare conversation upsert: %w", err)
+	}
+	defer stmt.Close()
+	for _, c := range convs {
+		if _, err := stmt.Exec(c.JID, c.Name, c.LastMsgTime, c.Preview, c.Unread, c.IsPinned, c.IsArchived); err != nil {
+			_ = tx.Rollback()
+			return fmt.Errorf("failed to upsert conversation %s: %w", c.JID, err)
+		}
+	}
+	return tx.Commit()
+}
+
 // UpsertConversation updates or inserts a conversation
 func (md *MessageDatabase) UpsertConversation(c Conversation) error {
 	_, err := md.db.Exec(`
@@ -487,7 +701,7 @@ func (md *MessageDatabase) GetConversations() ([]Conversation, error) {
 		}
 		convs = append(convs, c)
 	}
-	return convs, nil
+	return convs, rows.Err()
 }
 
 // GetMessages retrieves all messages for a chat.
@@ -521,13 +735,13 @@ func (md *MessageDatabase) SearchMessages(chatId, keyword string, limit int) ([]
 	var err error
 	if chatId != "" {
 		rows, err = md.db.Query(`
-			SELECT `+messageColumns+`
+			SELECT `+displayMessageColumns+`
 			FROM messages
 			WHERE chat_id = ? AND text LIKE ? ESCAPE '\'
 			ORDER BY timestamp DESC LIMIT ?`, chatId, likePattern, limit)
 	} else {
 		rows, err = md.db.Query(`
-			SELECT `+messageColumns+`
+			SELECT `+displayMessageColumns+`
 			FROM messages
 			WHERE text LIKE ? ESCAPE '\'
 			ORDER BY timestamp DESC LIMIT ?`, likePattern, limit)
@@ -547,7 +761,7 @@ func (md *MessageDatabase) GetMessagesPaginated(chatId string, beforeTimestamp u
 		return nil, fmt.Errorf("database not initialized")
 	}
 	rows, err := md.db.Query(`
-		SELECT `+messageColumns+`
+		SELECT `+displayMessageColumns+`
 		FROM messages
 		WHERE chat_id = ? AND timestamp < ?
 		ORDER BY timestamp DESC LIMIT ?`, chatId, beforeTimestamp, limit)

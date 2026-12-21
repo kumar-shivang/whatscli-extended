@@ -90,13 +90,15 @@ func main() {
 	ctx.TextInput.SetDoneFunc(EnterCommand)
 	setupCommandCompletion(ctx.TextInput)
 	ctx.TextInput.SetInputCapture(func(event *tcell.EventKey) *tcell.EventKey {
+		switch event.Key() {
+		case tcell.KeyTab, tcell.KeyUp, tcell.KeyDown, tcell.KeyPgUp, tcell.KeyPgDn:
+		default:
+			return event
+		}
 		// While a command name is typed, Tab and the arrow keys belong to
 		// the command drop-down (ui_complete.go), not to panels or scrolling.
 		if commandListOpen() {
-			switch event.Key() {
-			case tcell.KeyTab, tcell.KeyUp, tcell.KeyDown, tcell.KeyPgUp, tcell.KeyPgDn:
-				return event
-			}
+			return event
 		}
 		if event.Key() == tcell.KeyTab {
 			if ctx.StatusTable != nil && ctx.StatusTable.GetRowCount() > 0 {
