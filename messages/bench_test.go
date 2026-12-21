@@ -117,6 +117,34 @@ func BenchmarkSearchMessages(b *testing.B) {
 	}
 }
 
+func BenchmarkSearchMessagesRareMatch(b *testing.B) {
+	md := newBenchDB(b)
+	chat := "bench-search-rare@s.whatsapp.net"
+	seedBenchMessages(b, md, chat, 5000, false)
+
+	b.ResetTimer()
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		if _, err := md.SearchMessages(chat, "number 4999 ", 50); err != nil {
+			b.Fatalf("SearchMessages: %v", err)
+		}
+	}
+}
+
+func BenchmarkSearchMessagesNoMatch(b *testing.B) {
+	md := newBenchDB(b)
+	chat := "bench-search-none@s.whatsapp.net"
+	seedBenchMessages(b, md, chat, 5000, false)
+
+	b.ResetTimer()
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		if _, err := md.SearchMessages(chat, "zzz_no_such_keyword_zzz", 50); err != nil {
+			b.Fatalf("SearchMessages: %v", err)
+		}
+	}
+}
+
 func BenchmarkGetRecentIncomingIDsForLatestSender(b *testing.B) {
 	md := newBenchDB(b)
 	chat := "bench-group@g.us"
@@ -138,6 +166,32 @@ func BenchmarkRaiseMessageStatus(b *testing.B) {
 	ids := make([]string, len(msgs))
 	for i, m := range msgs {
 		ids[i] = m.Id
+	}
+
+	b.ResetTimer()
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		b.StopTimer()
+		if _, err := md.db.Exec(`UPDATE messages SET status = ? WHERE chat_id = ?`, StatusSent, chat); err != nil {
+			b.Fatalf("reset status: %v", err)
+		}
+		b.StartTimer()
+		if _, _, err := md.RaiseMessageStatus(ids, StatusRead); err != nil {
+			b.Fatalf("RaiseMessageStatus: %v", err)
+		}
+	}
+}
+
+func BenchmarkRaiseMessageStatusDuplicate(b *testing.B) {
+	md := newBenchDB(b)
+	chat := "bench-status-dup@s.whatsapp.net"
+	msgs := seedBenchMessages(b, md, chat, 100, false)
+	ids := make([]string, len(msgs))
+	for i, m := range msgs {
+		ids[i] = m.Id
+	}
+	if _, _, err := md.RaiseMessageStatus(ids, StatusRead); err != nil {
+		b.Fatalf("seed RaiseMessageStatus: %v", err)
 	}
 
 	b.ResetTimer()
