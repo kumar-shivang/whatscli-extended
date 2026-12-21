@@ -7,6 +7,7 @@ _Last updated: 2026-11-23T10:02:35+00:00 (emoji picker, unreleased)_
 ## [Unreleased]
 
 ### Added
+- Terminal window title shows the total unread count, e.g. `(3) whatscli` (muted chats are not counted). Turn it off with `unread_in_title = false` under `[general]`.
 - VS Code mode (`--vscode`, `vscode_mode = true` under `[ui]`, or `/vs-code-mode [on|off]` at runtime): Alt+letter keys that do not collide with VS Code's integrated terminal shortcuts. Keys you customised are kept. The mouse toggle is now configurable (`toggle_mouse`, default `Ctrl+p`).
 - Windows: `install.ps1` (`irm ... | iex`) installs the latest release with checksum verification, and `/update` now works on Windows (the running exe is moved aside to `whatscli.exe.old` and removed on the next start).
 - `install.sh` (`curl ... | bash`) installs the latest release on Linux and macOS with checksum verification; `/update` installs the newest release over the running binary and exits; releases now include macOS (amd64, arm64) builds, and each merge to `master` is tagged `v1.7.N` and released by `.github/workflows/auto-release.yml`.

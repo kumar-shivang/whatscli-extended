@@ -28,6 +28,7 @@ type General struct {
 	ShowCommand         string
 	EnableNotifications bool
 	UseTerminalBell     bool
+	UnreadInTitle       bool   // show the total unread count in the terminal window title
 	PlaySound           bool   // play a sound on notification
 	NotificationSound   string // path to a custom sound file; empty = built-in
 	NotificationTimeout int64
@@ -178,6 +179,7 @@ var Config = IniFile{
 		ShowCommand:         "jp2a --color",
 		EnableNotifications: true,
 		UseTerminalBell:     false,
+		UnreadInTitle:       true,
 		PlaySound:           true,
 		NotificationSound:   "",
 		NotificationTimeout: 60,
