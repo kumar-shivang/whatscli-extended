@@ -18,7 +18,7 @@ func TestChatListCoalescer_CoalescesBurst(t *testing.T) {
 	done := make(chan struct{}, 4)
 	c := &chatListCoalescer{
 		window: 20 * time.Millisecond,
-		flush: func(pq []*messages.Conversation) {
+		flush: func(pq []*messages.Conversation, rev uint64) {
 			calls.Add(1)
 			gotLen.Store(int32(len(pq)))
 			done <- struct{}{}
@@ -41,6 +41,22 @@ func TestChatListCoalescer_CoalescesBurst(t *testing.T) {
 	}
 	if gotLen.Load() != 3 {
 		t.Errorf("expected latest snapshot of 3 chats, got %d", gotLen.Load())
+	}
+}
+
+func TestChatListCoalescer_RejectsStaleRevision(t *testing.T) {
+	c := &chatListCoalescer{}
+	if !c.markApplied(2) {
+		t.Fatal("expected rev 2 accepted")
+	}
+	if c.markApplied(1) {
+		t.Fatal("expected stale rev 1 rejected")
+	}
+	if c.markApplied(2) {
+		t.Fatal("expected duplicate rev 2 rejected")
+	}
+	if !c.markApplied(3) {
+		t.Fatal("expected newer rev 3 accepted")
 	}
 }
 

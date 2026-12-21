@@ -20,38 +20,62 @@ import (
 const chatListCoalesceWindow = 60 * time.Millisecond
 
 type chatListCoalescer struct {
-	mu      sync.Mutex
-	window  time.Duration
-	pending []*messages.Conversation
-	timer   *time.Timer
-	flush   func([]*messages.Conversation)
+	mu         sync.Mutex
+	window     time.Duration
+	pending    []*messages.Conversation
+	pendingSeq uint64
+	seq        uint64
+	appliedSeq uint64
+	timer      *time.Timer
+	flush      func([]*messages.Conversation, uint64)
 }
 
 func (c *chatListCoalescer) schedule(pq []*messages.Conversation) {
 	c.mu.Lock()
+	c.seq++
 	c.pending = pq
+	c.pendingSeq = c.seq
 	if c.timer == nil {
 		c.timer = time.AfterFunc(c.window, func() {
 			c.mu.Lock()
 			list := c.pending
+			rev := c.pendingSeq
 			c.pending = nil
 			c.timer = nil
 			c.mu.Unlock()
 			if list != nil && c.flush != nil {
-				c.flush(list)
+				c.flush(list, rev)
 			}
 		})
 	}
 	c.mu.Unlock()
 }
 
+// markApplied records rev if it is newer than the last applied revision and
+// returns false for stale snapshots delivered out of order.
+func (c *chatListCoalescer) markApplied(rev uint64) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if rev <= c.appliedSeq {
+		return false
+	}
+	c.appliedSeq = rev
+	return true
+}
+
 var chatListUpdates = &chatListCoalescer{
 	window: chatListCoalesceWindow,
-	flush: func(pq []*messages.Conversation) {
+}
+
+func init() {
+	chatListUpdates.flush = func(pq []*messages.Conversation, rev uint64) {
 		ctx.App.QueueUpdateDraw(func() {
+			if !chatListUpdates.markApplied(rev) {
+				return
+			}
 			applyChatListUpdate(pq)
 		})
-	},
+	}
 }
 
 type UiHandler struct{}
