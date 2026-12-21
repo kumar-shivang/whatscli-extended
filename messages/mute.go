@@ -248,6 +248,7 @@ func (eh *eventHandler) handleMute(evt *events.Mute) {
 // store.
 func (eh *eventHandler) handleAppStateSyncComplete(_ *events.AppStateSyncComplete) {
 	eh.sm.muteCache.reset()
+	eh.sm.senderCache.reset()
 
 	eh.sm.mu.RLock()
 	safeList := eh.sm.snapshotPQ()

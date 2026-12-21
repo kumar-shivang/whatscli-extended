@@ -65,6 +65,76 @@ func (sm *SessionManager) ownJID() types.JID {
 	return client.Store.ID.ToNonAD()
 }
 
+// labelQuotesBatch resolves QuoteName and QuoteText for all replies in msgs
+// using a single batched GetQuotePreviews query (no media_proto blobs) and
+// reuses senderCache across both message senders and quoted senders.
+func (sm *SessionManager) labelQuotesBatch(msgs []Message, senderCache map[string]string) {
+	seen := make(map[string]struct{})
+	var ids []string
+	for i := range msgs {
+		qid := msgs[i].QuoteId
+		if qid == "" {
+			continue
+		}
+		if _, dup := seen[qid]; dup {
+			continue
+		}
+		seen[qid] = struct{}{}
+		ids = append(ids, qid)
+	}
+	if len(ids) == 0 {
+		return
+	}
+	var previews map[string]quotePreview
+	if sm.db != nil {
+		if got, err := sm.db.GetQuotePreviews(ids); err == nil {
+			previews = got
+		}
+	}
+	resolveSender := func(contactID, stored string) string {
+		if senderCache != nil && contactID != "" {
+			if label, ok := senderCache[contactID]; ok {
+				return label
+			}
+		}
+		label := sm.senderLabel(contactID, stored)
+		if senderCache != nil && contactID != "" {
+			senderCache[contactID] = label
+		}
+		return label
+	}
+	var own types.JID
+	ownLoaded := false
+	for i := range msgs {
+		m := &msgs[i]
+		if m.QuoteId == "" {
+			continue
+		}
+		if q, ok := previews[m.QuoteId]; ok {
+			m.QuoteText = q.Text
+			if q.FromMe {
+				m.QuoteName = QuoteYou
+			} else {
+				m.QuoteName = resolveSender(q.ContactID, q.ContactShort)
+			}
+			continue
+		}
+		sender, err := types.ParseJID(m.QuoteSender)
+		if err != nil || sender.User == "" {
+			continue
+		}
+		if !ownLoaded {
+			own = sm.ownJID()
+			ownLoaded = true
+		}
+		if !own.IsEmpty() && sm.sameUser(sender, own) {
+			m.QuoteName = QuoteYou
+			continue
+		}
+		m.QuoteName = resolveSender(m.QuoteSender, "")
+	}
+}
+
 // labelQuote sets QuoteName (who is quoted). When the quoted message is
 // stored, its name and text come from our copy, not from the copy the
 // replying side sent (which it could have changed). Never call it under
