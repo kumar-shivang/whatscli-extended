@@ -704,3 +704,33 @@ func TestGetLatestMessages_OrderAndLimit(t *testing.T) {
 		t.Errorf("expected media_proto omitted from GetLatestMessages")
 	}
 }
+
+func TestKeysetPagination_TieBreaksByID(t *testing.T) {
+	md := newTestDB(t)
+	chat := "keyset@s.whatsapp.net"
+	// Three messages share timestamp 1000.
+	for _, m := range []Message{
+		{Id: "a", ChatId: chat, Timestamp: 1000, Text: "a"},
+		{Id: "b", ChatId: chat, Timestamp: 1000, Text: "b"},
+		{Id: "c", ChatId: chat, Timestamp: 1000, Text: "c"},
+		{Id: "d", ChatId: chat, Timestamp: 1001, Text: "d"},
+	} {
+		addTestMsg(t, md, m)
+	}
+
+	before, err := md.GetMessagesBeforeKey(chat, 1000, "c", 10)
+	if err != nil {
+		t.Fatalf("GetMessagesBeforeKey: %v", err)
+	}
+	if len(before) != 2 || before[0].Id != "a" || before[1].Id != "b" {
+		t.Fatalf("before (1000, c): got %v, want [a b]", msgIDs(before))
+	}
+
+	after, err := md.GetMessagesAfterKey(chat, 1000, "a", 10)
+	if err != nil {
+		t.Fatalf("GetMessagesAfterKey: %v", err)
+	}
+	if len(after) != 3 || after[0].Id != "b" || after[1].Id != "c" || after[2].Id != "d" {
+		t.Fatalf("after (1000, a): got %v, want [b c d]", msgIDs(after))
+	}
+}

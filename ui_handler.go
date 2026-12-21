@@ -80,17 +80,35 @@ func init() {
 
 type UiHandler struct{}
 
+// maxViewportMessages bounds how many messages (and formatted text) stay
+// live in ctx.CurRegions and ctx.TextView so long-running sessions stay
+// constant-memory regardless of chat length. Older messages remain in SQLite.
+const maxViewportMessages = 600
+
+// trimViewport keeps at most the newest limit messages in a freshly copied
+// slice so evicted messages can be garbage-collected.
+func trimViewport(msgs []messages.Message, limit int) ([]messages.Message, bool) {
+	if limit <= 0 || len(msgs) <= limit {
+		return msgs, false
+	}
+	trimmed := make([]messages.Message, limit)
+	copy(trimmed, msgs[len(msgs)-limit:])
+	return trimmed, true
+}
+
 func (u UiHandler) NewMessage(msg messages.Message) {
 	// QueueUpdateDraw must be called from a goroutine to avoid blocking the caller.
 	go ctx.App.QueueUpdateDraw(func() {
 		prev := lastShown(ctx.CurRegions)
 		ctx.CurRegions = append(ctx.CurRegions, msg)
+		var trimmed bool
+		ctx.CurRegions, trimmed = trimViewport(ctx.CurRegions, maxViewportMessages)
 		if strings.TrimSpace(msg.Text) == "" {
 			return // not shown, as in a full redraw
 		}
-		if prev != nil && prev.FromMe && prev.Status != messages.StatusUnknown {
-			// The previous last message shows its status ticks, which
-			// belong to the last message only: redraw instead of append.
+		if trimmed || (prev != nil && prev.FromMe && prev.Status != messages.StatusUnknown) {
+			// Re-render when evicting older messages from the viewport or when
+			// moving status ticks off the previous last message.
 			renderScreen(ctx.CurRegions)
 			return
 		}
@@ -138,6 +156,7 @@ func renderScreen(msgs []messages.Message) {
 	if w := paneWidth(); w > 0 {
 		messageWrapWidth = w
 	}
+	msgs, _ = trimViewport(msgs, maxViewportMessages)
 	ctx.TextView.Clear()
 	screen := getMessagesString(msgs)
 	ctx.TextView.SetText(screen)
